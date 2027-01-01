@@ -1,0 +1,484 @@
+From 9b5e41d4241c234331d7ba939c1b44a889e08707 Mon Sep 17 00:00:00 2001
+From: Bruno <bruno@localhost>
+Date: Fri, 1 Jan 2027 14:50:48 +0100
+Subject: [PATCH 4/4] port: Evercade window, input and menu adaptations
+
+---
+ port/src/input.c          | 219 ++++++++++++++++++++++++++++++++++++++
+ port/src/main.c           |   7 ++
+ port/src/optionsoverlay.c |  18 ++++
+ port/src/system.c         |  14 ++-
+ port/src/updatecheck.c    |   3 +
+ port/src/video.c          |  25 +++++
+ 6 files changed, 285 insertions(+), 1 deletion(-)
+
+diff --git a/port/src/input.c b/port/src/input.c
+index 44b6086..2bd65a5 100644
+--- a/port/src/input.c
++++ b/port/src/input.c
+@@ -462,6 +462,17 @@ enum { PA_FIRE, PA_AIM, PA_USE, PA_RELOAD, PA_CROUCH, PA_NEXTWPN, PA_PREVWPN,
+ /* Jinx 1.1 (D394) = def. Fire/Aim analog triggers act in any state; every
+  * digital source only acts while a stage is playable (facePlayable). */
+ static const struct { const char *key; const char *label; const char *def; } kPadAct[PA_COUNT] = {
++#ifdef TARGET_EVERCADE
++    [PA_FIRE]    = { "Fire",       "Fire",             "righttrigger" },
++    [PA_AIM]     = { "Aim",        "Aim",              "lefttrigger" },
++    [PA_USE]     = { "Use",        "Use / action",     "a" },
++    [PA_RELOAD]  = { "Reload",     "Reload",           "x" },
++    [PA_CROUCH]  = { "Crouch",     "Crouch",           "b" },
++    [PA_NEXTWPN] = { "NextWeapon", "Next weapon",      "y" },
++    [PA_PREVWPN] = { "PrevWeapon", "Previous weapon",  "none" },
++    [PA_GADGET]  = { "Gadget",     "Cycle gadget",     "none" },
++    [PA_START]   = { "Start",      "Start / pause",    "start" },
++#else
+     [PA_FIRE]    = { "Fire",       "Fire",             "righttrigger" },
+     [PA_AIM]     = { "Aim",        "Aim",              "lefttrigger,leftshoulder" },
+     [PA_USE]     = { "Use",        "Use / action",     "a" },
+@@ -471,6 +482,7 @@ static const struct { const char *key; const char *label; const char *def; } kPa
+     [PA_PREVWPN] = { "PrevWeapon", "Previous weapon",  "none" },
+     [PA_GADGET]  = { "Gadget",     "Cycle gadget",     "b" },
+     [PA_START]   = { "Start",      "Start / pause",    "start" },
++#endif
+ };
+ 
+ /* D643 (#145 b/c, #149): Original control scheme = a STRICT virtual N64
+@@ -507,7 +519,11 @@ static int  padPreset[MAX_PADS] = {0};           /* D518: per-seat (Input.PadPre
+  * control style for continuous analog pitch;
+  * 0 = legacy 1.1/HONEY + D166 digital pulse.
+  * (D498: declared here so the stick-style helpers below can read it.) */
++#ifdef TARGET_EVERCADE
++static int naturalPitchMode = 0;                 /* Input.NaturalPitch (HONEY 1.1 default for D-pad VS-R) */
++#else
+ static int naturalPitchMode = 1;                 /* Input.NaturalPitch */
++#endif
+ static int controlScheme = 0;                    /* D513 Input.ControlScheme: 0 Modern (port forces the style), 1 OG (the game's own selection is honoured) */
+ /* D513 accessor (#145): watchsettings.c gates D564's pin of the game's own
+  * "Look up/down" value on this: in the Modern scheme the port's Invert
+@@ -1920,10 +1936,156 @@ void inputForceNumPlayers(void)
+     }
+ }
+ 
++#ifdef EVERCADE_DEVICE
++#define EVERCADE_MAX_RAW_JOYS 16
++#define EVERCADE_RAW_MAX_BTNS 64
++#define EVERCADE_RAW_MAX_HATS 16
++#define EVERCADE_RAW_MAX_AXES 16
++
++struct EvercadeRawJoy {
++    SDL_Joystick *joy;
++    SDL_JoystickID instance_id;
++    Uint8 prev_btns[EVERCADE_RAW_MAX_BTNS];
++    Uint8 prev_hats[EVERCADE_RAW_MAX_HATS];
++    int8_t prev_axes[EVERCADE_RAW_MAX_AXES];
++    int exit_armed;
++    int exit_chord_frames;
++};
++
++static struct EvercadeRawJoy s_evercadeRawJoys[EVERCADE_MAX_RAW_JOYS];
++
++static void evercadeCloseRawJoySlot(int slot)
++{
++    if (s_evercadeRawJoys[slot].joy) {
++        SDL_JoystickClose(s_evercadeRawJoys[slot].joy);
++    }
++    memset(&s_evercadeRawJoys[slot], 0, sizeof(s_evercadeRawJoys[slot]));
++    s_evercadeRawJoys[slot].instance_id = -1;
++}
++
++static void evercadeCloseAllRawJoys(void)
++{
++    for (int k = 0; k < EVERCADE_MAX_RAW_JOYS; k++) {
++        evercadeCloseRawJoySlot(k);
++    }
++}
++
++static void evercadePollRawJoys(void)
++{
++    for (int k = 0; k < EVERCADE_MAX_RAW_JOYS; k++) {
++        if (s_evercadeRawJoys[k].joy && !SDL_JoystickGetAttached(s_evercadeRawJoys[k].joy)) {
++            sysLogPrintf(LOG_INFO, "[evercade] raw_joy[%d] (id=%d) detached",
++                         k, (int)s_evercadeRawJoys[k].instance_id);
++            evercadeCloseRawJoySlot(k);
++        }
++    }
++
++    const int num_joys = SDL_NumJoysticks();
++    for (int i = 0; i < num_joys; i++) {
++        const SDL_JoystickID dev_id = SDL_JoystickGetDeviceInstanceID(i);
++        if (dev_id < 0) continue;
++        int already_open = 0, free_slot = -1;
++        for (int k = 0; k < EVERCADE_MAX_RAW_JOYS; k++) {
++            if (s_evercadeRawJoys[k].joy && s_evercadeRawJoys[k].instance_id == dev_id) {
++                already_open = 1;
++                break;
++            }
++            if (!s_evercadeRawJoys[k].joy && free_slot < 0) {
++                free_slot = k;
++            }
++        }
++        if (already_open || free_slot < 0) continue;
++        SDL_Joystick *joy = SDL_JoystickOpen(i);
++        if (joy) {
++            char guid_str[64] = { 0 };
++            SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(joy), guid_str, sizeof(guid_str));
++            memset(&s_evercadeRawJoys[free_slot], 0, sizeof(s_evercadeRawJoys[free_slot]));
++            s_evercadeRawJoys[free_slot].joy = joy;
++            s_evercadeRawJoys[free_slot].instance_id = SDL_JoystickInstanceID(joy);
++            sysLogPrintf(LOG_INFO, "[evercade] opened fallback raw joy %d (slot=%d id=%d): '%s' guid=%s (btns=%d axes=%d hats=%d)",
++                         i, free_slot, (int)s_evercadeRawJoys[free_slot].instance_id,
++                         SDL_JoystickName(joy) ? SDL_JoystickName(joy) : "(null)",
++                         guid_str, SDL_JoystickNumButtons(joy),
++                         SDL_JoystickNumAxes(joy), SDL_JoystickNumHats(joy));
++        }
++    }
++
++    for (int k = 0; k < EVERCADE_MAX_RAW_JOYS; k++) {
++        struct EvercadeRawJoy *rj = &s_evercadeRawJoys[k];
++        if (!rj->joy) continue;
++        const int nbtns = SDL_JoystickNumButtons(rj->joy);
++        const int nhats = SDL_JoystickNumHats(rj->joy);
++        const int naxes = SDL_JoystickNumAxes(rj->joy);
++        int pressed_btns = 0;
++        for (int b = 0; b < nbtns; b++) {
++            const Uint8 v = SDL_JoystickGetButton(rj->joy, b);
++            if (v) pressed_btns++;
++            if (b < EVERCADE_RAW_MAX_BTNS && v != rj->prev_btns[b]) {
++                rj->prev_btns[b] = v;
++                sysLogPrintf(LOG_INFO, "[evercade] raw_joy[%d] btn %d = %d", k, b, (int)v);
++            }
++        }
++        for (int h = 0; h < nhats && h < EVERCADE_RAW_MAX_HATS; h++) {
++            const Uint8 v = SDL_JoystickGetHat(rj->joy, h);
++            if (v != rj->prev_hats[h]) {
++                rj->prev_hats[h] = v;
++                sysLogPrintf(LOG_INFO, "[evercade] raw_joy[%d] hat %d = 0x%02x", k, h, (unsigned)v);
++            }
++        }
++        for (int a = 0; a < naxes && a < EVERCADE_RAW_MAX_AXES; a++) {
++            const Sint16 raw = SDL_JoystickGetAxis(rj->joy, a);
++            const int8_t v = (raw > 16384) ? 1 : ((raw < -16384) ? -1 : 0);
++            if (v != rj->prev_axes[a]) {
++                rj->prev_axes[a] = v;
++                sysLogPrintf(LOG_INFO, "[evercade] raw_joy[%d] axis %d = %d (raw=%d)", k, a, (int)v, (int)raw);
++            }
++        }
++        if (pressed_btns < 2) {
++            rj->exit_armed = 1;
++            rj->exit_chord_frames = 0;
++        } else if (rj->exit_armed && ++rj->exit_chord_frames >= 90) {
++            sysLogPrintf(LOG_INFO, "[evercade] %d raw buttons held on raw_joy[%d]; exiting cleanly", pressed_btns, k);
++            videoRequestQuit("Evercade raw joystick exit chord");
++            rj->exit_armed = 0;
++            rj->exit_chord_frames = 0;
++        }
++    }
++}
++#endif
++
+ void inputUpdate(void)
+ {
+     if (SDL_AtomicSet(&s_rescanReq, 0)) inputRescanPads();   /* D450 */
+     SDL_GameControllerUpdate();
++#ifdef EVERCADE_DEVICE
++    {
++        static int s_lastNumJoys = -1;
++        const int num_joys = SDL_NumJoysticks();
++        if (num_joys != s_lastNumJoys) {
++            s_lastNumJoys = num_joys;
++            sysLogPrintf(LOG_INFO, "[evercade] SDL_NumJoysticks() = %d", num_joys);
++            for (int i = 0; i < num_joys; i++) {
++                char guid_str[64] = { 0 };
++                SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i), guid_str, sizeof(guid_str));
++                sysLogPrintf(LOG_INFO, "[evercade] joy %d: name='%s' guid=%s is_gc=%d",
++                             i, SDL_JoystickNameForIndex(i) ? SDL_JoystickNameForIndex(i) : "(null)",
++                             guid_str, (int)SDL_IsGameController(i));
++            }
++        }
++        int has_gc = 0;
++        for (int s = 0; s < MAX_PADS; s++) {
++            if (pads[s] && SDL_GameControllerGetAttached(pads[s])) {
++                has_gc = 1;
++                break;
++            }
++        }
++        if (!has_gc) {
++            evercadePollRawJoys();
++        } else {
++            evercadeCloseAllRawJoys();
++        }
++    }
++#endif
+     if (s_seatCompactOwed && !inputMpSplit()) {
+         inputOpenPads();   /* DNEW-mp-1: match over -> compact the seats */
+     }
+@@ -2500,7 +2662,11 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
+             int own = inputOverlayOwnerPad();
+             int closeNow = 0;
+             for (int i = 0; i < MAX_PADS; i++) {
++#ifdef TARGET_EVERCADE
++                int selNow = pads[i] ? SDL_GameControllerGetButton(pads[i], SDL_CONTROLLER_BUTTON_GUIDE) : 0;
++#else
+                 int selNow = pads[i] ? SDL_GameControllerGetButton(pads[i], SDL_CONTROLLER_BUTTON_BACK) : 0;
++#endif
+                 if (i == own && selNow && !padSelectPrev[i]) closeNow = 1;
+                 padSelectPrev[i] = selNow;
+             }
+@@ -3232,6 +3398,58 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
+             padActPrev[idx] = po.actHeld;
+         }
+ 
++#ifdef TARGET_EVERCADE
++        /* Evercade VS-R (d-pad only, no analog sticks):
++         *   D-pad      -> N64 analog stick (move/turn in HONEY 1.1; aim in aim mode; menu nav)
++         *   L1 / R1    -> C-Left / C-Right (strafe left / right)
++         *   Select     -> C-Up (look up / zoom)
++         *   B          -> C-Down (look down / crouch in gameplay)
++         *   Home/Guide -> Open / close the in-game Options Overlay
++         *   Select+Start (~1.5s) -> Clean exit to Evercade menu */
++        {
++            const int dUp    = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_UP);
++            const int dDown  = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
++            const int dLeft  = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
++            const int dRight = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
++            const int l1     = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
++            const int r1     = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
++            const int selBtn = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_BACK);
++            const int stBtn  = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_START);
++            const int bBtn   = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B);
++            const int faceOk = (idx == 0 || inputMpSplit()) && inputCanUseGameplayActions(padMenuMode);
++
++            if (dLeft)  sx = -STICK_MAX;
++            if (dRight) sx =  STICK_MAX;
++            if (dUp)    sy =  STICK_MAX;
++            if (dDown)  sy = -STICK_MAX;
++            button &= ~(GE_CONT_UP | GE_CONT_DOWN | GE_CONT_LEFT | GE_CONT_RIGHT);
++
++            if (faceOk) {
++                if (l1)     button |= GE_CONT_C; /* Strafe left  (C-Left) */
++                if (r1)     button |= GE_CONT_F; /* Strafe right (C-Right) */
++                if (selBtn) button |= GE_CONT_E; /* Look up / zoom (C-Up) */
++                if (bBtn)   button |= GE_CONT_D; /* Look down / crouch (C-Down) */
++            }
++
++            static int s_exitChordFrames[MAX_PADS] = { 0 };
++            if (selBtn && stBtn) {
++                if (++s_exitChordFrames[idx] >= 90) {
++                    sysLogPrintf(LOG_INFO, "[evercade] Select+Start held; exiting cleanly");
++                    videoRequestQuit("Evercade Select+Start exit chord");
++                    s_exitChordFrames[idx] = 0;
++                }
++            } else {
++                s_exitChordFrames[idx] = 0;
++            }
++
++            int guideNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE);
++            if (guideNow && !padSelectPrev[idx] && !optionsOverlayIsOpen()) {
++                s_ovOwner = idx;
++                optionsOverlayToggle();
++            }
++            padSelectPrev[idx] = guideNow;
++        }
++#else
+         /* Select (BACK) opens the F10 options overlay -- the gamepad
+          * equivalent of the F10 key for controller-only machines (Steam
+          * Deck). The game never reads BACK, so nothing is withheld. */
+@@ -3244,6 +3462,7 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
+             }
+             padSelectPrev[idx] = selNow;
+         }
++#endif
+     }
+ 
+     if (idx == 0 && scriptIsActive(0)) crouchNow = scriptSlots[0].crouch;
+diff --git a/port/src/main.c b/port/src/main.c
+index bb2b5c4..c52fcb9 100644
+--- a/port/src/main.c
++++ b/port/src/main.c
+@@ -105,6 +105,11 @@ static void portPrintHelp(const char *argv0)
+  * double-click / desktop launch has no redirected stderr, so it gets the box. */
+ static void portStartupErrorBox(const char *msg)
+ {
++#ifdef EVERCADE_DEVICE
++    if (msg && msg[0])
++        fprintf(stderr, "GoldenEye 007: %s\n", msg);
++    return;
++#endif
+     if (!msg || !msg[0] || getenv("GE_NOMSGBOX"))
+         return;
+ #if defined(PLATFORM_WINDOWS)
+@@ -249,7 +254,9 @@ int main(int argc, char **argv)
+      * skips it for good. */
+     configLoad();
+     videoApplySteamDeckPreset();
++#ifndef TARGET_EVERCADE
+     updateCheckStart();   /* opt-in (Game.CheckUpdates, default off); no-op otherwise */
++#endif
+     xblaInit();           /* XBLA HD textures: added-content/ -> mods/xbla/textures (only if Video.TexturePack=xbla) */
+     videoTexPackInit();   /* D615: HD texture packs (mods/<Video.TexturePack>/textures/) */
+     atexit(portAtExit);   /* persist config + window geometry on clean exit */
+diff --git a/port/src/optionsoverlay.c b/port/src/optionsoverlay.c
+index dd9e87b..54baee9 100644
+--- a/port/src/optionsoverlay.c
++++ b/port/src/optionsoverlay.c
+@@ -518,8 +518,13 @@ static struct Row rows[] = {
+     /* Hub-only rows (.hub): shown after a separator at the bottom of the F10 hub,
+      * hidden on the Game page. The front options screen still lists them here. */
+     { .key="__SepHub", .label="", .kind=ROW_ACTION, .hub=1 },
++#ifdef TARGET_EVERCADE
++    { .key="__ResumeGame", .label="Resume Game", .kind=ROW_ACTION, .hub=1 },
++    { .key="__QuitToDesktop", .label="Exit Game", .kind=ROW_ACTION, .hub=1 },
++#else
+     /* D293: in-game quit; not config-backed. */
+     { .key="__QuitToDesktop", .label="Quit to Desktop", .kind=ROW_ACTION, .hub=1 },
++#endif
+     /* D443: orderly quit (D344) + relaunch, so "(restart)" rows like
+      * Anti-aliasing can be applied without leaving the game by hand. */
+     { .key="__RestartGame", .label="Restart Game", .kind=ROW_ACTION, .hub=1 },
+@@ -1220,10 +1225,19 @@ static void overlayUpdateVisible(void)
+         }
+     }
+     if (s_section < 0) {   /* the six pages in PD hub order, then hub-only rows (separator, Restart, Quit) */
++#ifdef TARGET_EVERCADE
++        int resumeIdx = rowIndexByKey("__ResumeGame");
++        if (resumeIdx >= 0) s_visIdx[s_visN++] = resumeIdx;
++        for (int k = 0; k < NUM_ROOTS; k++)
++            s_visIdx[s_visN++] = optionsRootHeader(k);
++        for (int i = 0; i < NUM_ROWS; i++)
++            if (rows[i].hub && i != resumeIdx) s_visIdx[s_visN++] = i;
++#else
+         for (int k = 0; k < NUM_ROOTS; k++)
+             s_visIdx[s_visN++] = optionsRootHeader(k);
+         for (int i = 0; i < NUM_ROWS; i++)
+             if (rows[i].hub) s_visIdx[s_visN++] = i;
++#endif
+     }
+     if (s_visN == 0) {   /* cannot happen (toggles have no hide source) */
+         s_visIdx[s_visN++] = 0;
+@@ -1947,6 +1961,10 @@ static void rowAdjust(struct Row *r, int dir)
+         }
+         /* D293: same exit path as SDL_QUIT / Alt+F4 (video.c), just reachable
+          * without OS window chrome or a keyboard. */
++        if (!strcmp(r->key, "__ResumeGame")) {
++            if (s_open) optionsOverlayToggle();
++            break;
++        }
+         if (!strcmp(r->key, "__RestartGame")) {
+             /* D443: same orderly D344 quit; main.c's atexit handler saves
+              * config again and then relaunches (sysRelaunchSelf). */
+diff --git a/port/src/system.c b/port/src/system.c
+index e9c7175..b3ede99 100644
+--- a/port/src/system.c
++++ b/port/src/system.c
+@@ -378,6 +378,15 @@ void sysLogOpenFile(void)
+     char logpath[1024], prevpath[1024];
+     if (g_logFile || g_logFileTried)
+         return; /* idempotent */
++#ifdef EVERCADE_DEVICE
++    {
++        const char *dbg = getenv("GE_DEBUG_LOG");
++        if (!dbg || dbg[0] != '1') {
++            g_logFileTried = 1;
++            return;
++        }
++    }
++#endif
+     g_logFileTried = 1;
+ 
+     /* sysResolvePath returns one static buffer; copy each path out. */
+@@ -697,7 +706,10 @@ const char *sysResolvePath(const char *path)
+          * which only knew the CWD-relative path — silently failed to write.
+          * Prefer CWD data/ (dev/repo workflow), else exe-dir data/, and
+          * create the directory best-effort so first-run writes don't fail. */
+-        if (access("data", F_OK) == 0)
++        const char *geHome = getenv("GE007_HOME");
++        if (geHome && geHome[0]) {
++            snprintf(out, sizeof(out), "%s/data/%s", geHome, path + 3);
++        } else if (access("data", F_OK) == 0)
+             snprintf(out, sizeof(out), "data/%s", path + 3);
+         else {
+             static char sexedir[1024] = "";
+diff --git a/port/src/updatecheck.c b/port/src/updatecheck.c
+index 6138432..3525b60 100644
+--- a/port/src/updatecheck.c
++++ b/port/src/updatecheck.c
+@@ -165,6 +165,9 @@ static int updateCheckThread(void *unused)
+ 
+ void updateCheckStart(void)
+ {
++#ifdef TARGET_EVERCADE
++    return;
++#endif
+     if (!cfgCheckUpdates) return;   /* OFF by default: no thread, no network, no init */
+     SDL_Thread *t = SDL_CreateThread(updateCheckThread, "ge007-updatecheck", NULL);
+     if (t) SDL_DetachThread(t);
+diff --git a/port/src/video.c b/port/src/video.c
+index 609f407..2f5afa5 100644
+--- a/port/src/video.c
++++ b/port/src/video.c
+@@ -65,8 +65,13 @@ static int initDone = 0;
+  * at modern resolutions without requiring 4x anti-aliasing.
+  */
+ static int cfgVSync         = 1;   /* swap interval: 0 = off, 1 = on            */
++#ifdef TARGET_EVERCADE
++static int cfgFpsCap        = 60;  /* Evercade VS-R: 60 fps cap */
++static int cfgMSAA          = 1;   /* Evercade VS-R: GLES2 / Mali-450 has no MSAA FBO blit */
++#else
+ static int cfgFpsCap        = -1;  /* frame cap in fps; -1 = Auto (match display refresh, up to 4x the VI rate), 0 = uncapped (vsync); menu: Auto/30/60, and 90/120/144/165/240 = D578 interpolation */
+ static int cfgMSAA          = 2;   /* 1/2/4/8/16 samples; 2x default is lighter on low-end GPUs */
++#endif
+ static int cfgTexFilter     = 1;   /* 0 = nearest, 1 = bilinear (default), 2 = N64 3-point + trilinear, 3 = trilinear (Trilinear option, playtest 2026-10-03) */
+ static char cfgTexPack[64]      = {0}; /* D615: mod name, mods/<name>/textures/ (legacy data/texpacks/), "" = off */
+ static int cfgFixMipTex     = 1;   /* RC2: clip mip-contaminated texture uploads to base height */
+@@ -77,6 +82,17 @@ static float cfgFovScale    = 100.0f; /* D211: percent of the original vertical
+ static int cfgWidescreenAuto = 1;  /* WIDESCREEN-FOV-PLAN Phase 4: auto-scale vertical FOV by window aspect ratio; on by default, no-op at 4:3 */
+ static int cfgNativeWidescreen = 1; /* D334 (WIDESCREEN-FOV-PLAN Phase 2): project the world at the real window aspect (Hor+); no-op at 4:3 */
+ static int cfgHudScale = 100;        /* D226: HUD text/ammo scale %, 100 = original (no emission) */
++#ifdef TARGET_EVERCADE
++static int cfgDrawDistance      = 100;
++static int cfgFogDistance       = 100;
++static int cfgDrawDistanceAutoFov = 0;
++static int cfgLodDistance         = 100;
++static int cfgLodDistanceAutoFov  = 0;
++static int cfgAniso         = 1;
++static int cfgSafeAreaCrop  = 1;
++static int cfgAspectMode    = 0;
++static int cfgFullscreen    = 1;
++#else
+ static int cfgDrawDistance      = 200; /* % of authored far clip; D546: 2.0x default (was 2.5x) */
+ static int cfgFogDistance       = 100; /* D540: % of the authored fog distances; 100 = N64 */
+ static int cfgDrawDistanceAutoFov = 0; /* legacy ini option, no longer exposed in the menu */
+@@ -86,6 +102,7 @@ static int cfgAniso         = 4;   /* D212: anisotropic filtering samples; 4 = t
+ static int cfgSafeAreaCrop  = 1;   /* crop the N64 TV-overscan safe-area margin (visible as black top/bottom bars on PC) instead of showing it; on by default */
+ static int cfgAspectMode    = 0;   /* D447: 0 = Window (fill the window), 1 = Original (pillar/letterbox to the console aspect: 4:3, or 16:9 while the game's Ratio option is 16:9). D508: 2 = 16:9, 3 = 21:9 (forced) */
+ static int cfgFullscreen    = 0;   /* 0 = windowed, 1 = borderless fullscreen   */
++#endif
+ static int cfgFullscreenMode = 0;  /* D511: fullscreen flavour, 0 = borderless desktop, 1 = exclusive */
+ static int cfgDeckPresetApplied = 0; /* D283: 1 once the Steam Deck preset has been considered */
+ static int cfgLowEndConsidered = 0;  /* D482: 1 once the low-end GPU defaults have been considered */
+@@ -98,8 +115,13 @@ static int cfgDefaultsRev = 0;       /* D546: 1 once the 2.5x -> 2.0x draw/LOD d
+  * exit (see main.c's atexit handler), so after the first run the file pins
+  * whatever size you left it at.
+  */
++#ifdef TARGET_EVERCADE
++static int cfgWinW   = 640;
++static int cfgWinH   = 480;
++#else
+ static int cfgWinW   = 0;
+ static int cfgWinH   = 0;
++#endif
+ static int cfgWinX   = -1;
+ static int cfgWinY   = -1;
+ static int s_winRectEnv = 0;   /* D1076: GE_WINRECT active -> do not persist geometry */
+@@ -783,6 +805,9 @@ static int videoDetectSteamDeck(const char **why)
+ 
+ void videoApplySteamDeckPreset(void)
+ {
++#ifdef EVERCADE_DEVICE
++    return;
++#endif
+     const char *why = "";
+     if (!videoDetectSteamDeck(&why)) return;
+     if (cfgDeckPresetApplied) {
+-- 
+2.56.1
+

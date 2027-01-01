@@ -1,0 +1,695 @@
+From 294dc99d747df5c9a871ae2057545b454c874be4 Mon Sep 17 00:00:00 2001
+From: Bruno <bruno@localhost>
+Date: Fri, 1 Jan 2027 14:48:05 +0100
+Subject: [PATCH 2/4] port: 32-bit armhf and glibc 2.26 compatibility
+
+---
+ assets/animationtable_data.h |  2 +-
+ port/include/pc_protos.h     |  4 +-
+ port/include/platform.h      |  2 +-
+ port/include/portaddr.h      |  2 +
+ port/shim/PR/gbi.h           | 14 ++++++-
+ port/src/crash.c             | 22 +++++++++++
+ port/src/dram.c              | 36 +++++++++++++++---
+ port/src/fs.c                |  2 +-
+ port/src/interpportal.c      |  4 ++
+ port/src/libultra.c          |  4 ++
+ port/src/pccg.c              |  2 +-
+ port/src/pcmodels.c          |  2 +-
+ port/src/port_addr.c         |  6 +++
+ port/src/romconvert.c        |  2 +-
+ port/src/romdata.c           | 73 ++++++++++++++++++++++++++++++++++--
+ port/src/sha1.c              |  3 +-
+ src/game/image_bank.c        |  2 +-
+ src/game/initunk_005450.c    |  2 +-
+ src/game/loadobjectmodel.c   |  2 +-
+ src/game/objecthandler.c     |  2 +-
+ src/game/rsp.c               |  2 +-
+ src/memp.c                   |  2 +-
+ src/music.c                  |  6 +--
+ 23 files changed, 170 insertions(+), 28 deletions(-)
+
+diff --git a/assets/animationtable_data.h b/assets/animationtable_data.h
+index ec103bc..7936c15 100644
+--- a/assets/animationtable_data.h
++++ b/assets/animationtable_data.h
+@@ -197,7 +197,7 @@
+ // These are compile time extern constants (so not "really" const), but used the same
+ // as the defines above, which is to index into ptr_animation_table.
+ 
+-#if defined(__x86_64__) || (defined(__aarch64__) && defined(__APPLE__))
++#if defined(__x86_64__) || (defined(__aarch64__) && defined(__APPLE__)) || defined(PORT)
+ /* D34 (docs/dev/findings.md): on N64 this segment links at VMA 0
+  * (ge007.ld), so &ANIM_DATA_x is the record's offset within the
+  * animation_data segment and game code re-bases it with
+diff --git a/port/include/pc_protos.h b/port/include/pc_protos.h
+index 1e6320d..539b236 100644
+--- a/port/include/pc_protos.h
++++ b/port/include/pc_protos.h
+@@ -42,7 +42,7 @@
+ #undef strncpy
+ #endif
+ 
+-#if defined(PORT) && defined(PLATFORM_64BIT) && !defined(__cplusplus)
++#if defined(PORT) && !defined(__cplusplus)
+ 
+ #include <PR/ultratypes.h> /* u8..s32, f32, size_t (host on PC) */
+ #include <PR/gbi.h>        /* Gfx, Mtx, Vtx, Light (shimmed on PC) */
+@@ -493,5 +493,5 @@ Gfx * watchRenderControllerOpaque();
+ u32 weaponLoadProjectileModels();
+ void zbufSetBuffer();
+ 
+-#endif /* PORT && PLATFORM_64BIT && !__cplusplus */
++#endif /* PORT && !__cplusplus */
+ #endif /* _PC_PROTOS_H_ */
+diff --git a/port/include/platform.h b/port/include/platform.h
+index 3a4c6c0..575f54b 100644
+--- a/port/include/platform.h
++++ b/port/include/platform.h
+@@ -35,7 +35,7 @@
+   #define PLATFORM_X86 1
+ #elif defined(_M_X64) || defined(__x86_64__)
+   #define PLATFORM_X86_64 1
+-#elif defined(__aarch64__)
++#elif defined(__aarch64__) || defined(__arm__)
+   #define PLATFORM_ARM 1
+ #endif
+ 
+diff --git a/port/include/portaddr.h b/port/include/portaddr.h
+index 2b3f2d9..822c982 100644
+--- a/port/include/portaddr.h
++++ b/port/include/portaddr.h
+@@ -192,6 +192,7 @@ static inline void *portN64ToHost(uint32_t a)
+ static inline uint32_t portHostToN64(const void *p)
+ {
+     uintptr_t v = (uintptr_t)p;
++#if UINTPTR_MAX > 0xFFFFFFFFu
+     if (v - (uintptr_t)PORT_ADDR_BASE < (uintptr_t)PORT_ADDR_WINDOW) {
+         return (uint32_t)(v - (uintptr_t)PORT_ADDR_BASE);
+     }
+@@ -199,6 +200,7 @@ static inline uint32_t portHostToN64(const void *p)
+             && v - g_portImageBase < (uintptr_t)PORT_IMAGE_MAX) {
+         return (uint32_t)(0x40000000u + (v - g_portImageBase));
+     }
++#endif
+     return (uint32_t)v;
+ }
+ 
+diff --git a/port/shim/PR/gbi.h b/port/shim/PR/gbi.h
+index ef49392..8ac558c 100644
+--- a/port/shim/PR/gbi.h
++++ b/port/shim/PR/gbi.h
+@@ -62,16 +62,24 @@
+  *   bits 64-127 = addr
+  * So the LE-correct layout is:
+  */
++#if IS_64_BIT
+ typedef struct {
+     intptr_t  par : 24;   /* bits 0-23   = len (from packing) */
+     intptr_t  cmd : 8;    /* bits 24-31  = cmd (from packing) */
+     intptr_t  len : 32;   /* bits 32-63  = 0 (unused)         */
+     uintptr_t addr;       /* bits 64-127 = addr (from packing)*/
+ } Gdma_le;
++#else
++typedef struct {
++    unsigned int par : 24; /* bits 0-23  = len (from packing) */
++    unsigned int cmd : 8;  /* bits 24-31 = cmd (from packing) */
++    uintptr_t    addr;     /* bits 32-63 = addr (from packing)*/
++} Gdma_le;
++#endif
+ 
+ /*
+  * Gtri/Tri: the gSP1Triangle macro packs w0 = (cmd << 24) |
+- * (v0*2 << 16) | (v1*2 << 8) | (v2*2), w1 = 0. On a 64-bit LE host,
++ * (v0*2 << 16) | (v1*2 << 8) | (v2*2), w1 = 0. On a LE host,
+  * the vertex data is in bytes 0-2 (reversed order: v2, v1, v0).
+  * The game code reads tri.tri.v[0..2], so we place the Tri struct at
+  * bytes 0-3. The vertex order reversal is a port-layer concern.
+@@ -83,7 +91,11 @@ typedef struct {
+ 
+ typedef struct {
+     Tri_le          tri;  /* bytes 0-3 */
++#if IS_64_BIT
+     unsigned char   rest[12];          /* bytes 4-15 */
++#else
++    unsigned char   rest[4];           /* bytes 4-7  */
++#endif
+ } Gtri_le;
+ 
+ /*
+diff --git a/port/src/crash.c b/port/src/crash.c
+index e9b9142..cc53b9c 100644
+--- a/port/src/crash.c
++++ b/port/src/crash.c
+@@ -19,6 +19,7 @@
+ #endif
+ 
+ #include <stdlib.h>
++extern void free(void *ptr);
+ #include <stdio.h>
+ #include <string.h>
+ 
+@@ -410,6 +411,27 @@ static void crashStackTrace(char *msg, int sig, void *pc, ucontext_t *ucontext,
+                   (void *)ucontext->uc_mcontext.gregs[REG_RSP],
+                   (void *)ucontext->uc_mcontext.gregs[REG_RBP]);
+     }
++#elif defined(PLATFORM_LINUX) && defined(__arm__)
++    if (ucontext) {
++        CRASH_MSG("REGS: r0=%08lx r1=%08lx r2=%08lx r3=%08lx r4=%08lx r5=%08lx r6=%08lx r7=%08lx\n",
++                  (unsigned long)ucontext->uc_mcontext.arm_r0,
++                  (unsigned long)ucontext->uc_mcontext.arm_r1,
++                  (unsigned long)ucontext->uc_mcontext.arm_r2,
++                  (unsigned long)ucontext->uc_mcontext.arm_r3,
++                  (unsigned long)ucontext->uc_mcontext.arm_r4,
++                  (unsigned long)ucontext->uc_mcontext.arm_r5,
++                  (unsigned long)ucontext->uc_mcontext.arm_r6,
++                  (unsigned long)ucontext->uc_mcontext.arm_r7);
++        CRASH_MSG("r8=%08lx r9=%08lx r10=%08lx fp=%08lx ip=%08lx sp=%08lx lr=%08lx pc=%08lx\n",
++                  (unsigned long)ucontext->uc_mcontext.arm_r8,
++                  (unsigned long)ucontext->uc_mcontext.arm_r9,
++                  (unsigned long)ucontext->uc_mcontext.arm_r10,
++                  (unsigned long)ucontext->uc_mcontext.arm_fp,
++                  (unsigned long)ucontext->uc_mcontext.arm_ip,
++                  (unsigned long)ucontext->uc_mcontext.arm_sp,
++                  (unsigned long)ucontext->uc_mcontext.arm_lr,
++                  (unsigned long)ucontext->uc_mcontext.arm_pc);
++    }
+ #elif defined(PLATFORM_MACOS) && defined(PLATFORM_ARM)
+     /* Darwin's uc_mcontext is a POINTER to __darwin_mcontext64; the arm64
+      * thread state is __ss.__x[0..28], __fp, __lr, __sp, __pc. */
+diff --git a/port/src/dram.c b/port/src/dram.c
+index cf39fdf..30ab854 100644
+--- a/port/src/dram.c
++++ b/port/src/dram.c
+@@ -69,8 +69,12 @@
+ #include <fcntl.h>
+ #include <stdio.h>
+ #include <sys/mman.h>
++#include <errno.h>
++#include <string.h>
+ #include <sys/stat.h>
++#include <sys/syscall.h>
+ #include <unistd.h>
++extern int mkstemp(char *tmpl);
+ #endif
+ 
+ #define DRAM_V1_BASE   PORT_DRAM_V1_BASE /* s32-safe "virtual" view (portaddr.h) */
+@@ -141,26 +145,46 @@ void *dramReserve(void)
+     if (fd >= 0)
+         shm_unlink(shmName);
+ #else
+-    int fd = memfd_create("ge007_dram", 0);
++    int fd = -1;
++#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))
++    fd = memfd_create("ge007_dram", 0);
++#elif defined(SYS_memfd_create)
++    /* glibc < 2.27 (e.g. EverSDK glibc 2.26) lacks the wrapper; call syscall directly. */
++    fd = (int)syscall(SYS_memfd_create, "ge007_dram", 0);
+ #endif
+     if (fd < 0) {
+-        sysFatalError("dram: could not create shared backing store");
++        char shmName[64];
++        snprintf(shmName, sizeof(shmName), "/ge007_dram_%ld", (long)getpid());
++        fd = shm_open(shmName, O_RDWR | O_CREAT, 0600);
++        if (fd >= 0)
++            shm_unlink(shmName);
++    }
++    if (fd < 0) {
++        char tmpPath[] = "/tmp/ge007_dram_XXXXXX";
++        fd = mkstemp(tmpPath);
++        if (fd >= 0)
++            unlink(tmpPath);
++    }
++#endif
++    if (fd < 0) {
++        sysFatalError("dram: could not create shared backing store: %s", strerror(errno));
+     }
+     if (ftruncate(fd, DRAM_SIZE) != 0) {
+-        sysFatalError("dram: ftruncate failed");
++        sysFatalError("dram: ftruncate failed: %s", strerror(errno));
+     }
+ 
+     void *v1 = mmap((void *)DRAM_V1_BASE, DRAM_SIZE, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_FIXED, fd, 0);
+     if (v1 == MAP_FAILED || v1 != (void *)DRAM_V1_BASE) {
+-        sysFatalError("dram: could not map DRAM at %p", (void *)DRAM_V1_BASE);
++        sysFatalError("dram: could not map DRAM at %p: %s",
++                      (void *)DRAM_V1_BASE, strerror(errno));
+     }
+ 
+     void *v2 = mmap((void *)DRAM_K0_BASE, DRAM_SIZE, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_FIXED, fd, 0);
+     if (v2 == MAP_FAILED || v2 != (void *)DRAM_K0_BASE) {
+-        sysFatalError("dram: could not map KSEG0 mirror at %p",
+-                      (void *)DRAM_K0_BASE);
++        sysFatalError("dram: could not map KSEG0 mirror at %p: %s",
++                      (void *)DRAM_K0_BASE, strerror(errno));
+     }
+ 
+     ((volatile char *)v1)[0] = 0x5A;
+diff --git a/port/src/fs.c b/port/src/fs.c
+index 973964c..30336d9 100644
+--- a/port/src/fs.c
++++ b/port/src/fs.c
+@@ -15,7 +15,7 @@
+ 
+ /* D38: <stdlib.h> resolves to the decomp's N64 stub (body #if 0'd) via the
+  * include path, so declare the host functions this file uses. */
+-extern void *calloc(unsigned long long count, unsigned long long size);
++extern void *calloc(size_t count, size_t size);
+ extern void free(void *ptr);
+ 
+ #include "platform.h"
+diff --git a/port/src/interpportal.c b/port/src/interpportal.c
+index 7525453..47e09da 100644
+--- a/port/src/interpportal.c
++++ b/port/src/interpportal.c
+@@ -265,8 +265,12 @@ static void ip_snapshot_objs(IpSnap *s)
+          * vtx/matrix pool lies in the 32-bit window (D500 puts it at 0x70xxxxxx);
+          * say so once if a platform ever breaks that. */
+         static int warned = 0;
++#if UINTPTR_MAX > 0xFFFFFFFFu
+         if (!warned && ((s_objPoolLo - (uintptr_t) PORT_ADDR_BASE) >= (uintptr_t) PORT_ADDR_WINDOW ||
+                         (s_objPoolHi - (uintptr_t) PORT_ADDR_BASE) > (uintptr_t) PORT_ADDR_WINDOW || s_objPoolLo > s_objPoolHi)) {
++#else
++        if (!warned && s_objPoolLo > s_objPoolHi) {
++#endif
+             warned = 1;
+             sysLogPrintf(LOG_WARNING, "D957: vtx pool %p..%p is outside the N64 address window", (void *) s_objPoolLo, (void *) s_objPoolHi);
+         }
+diff --git a/port/src/libultra.c b/port/src/libultra.c
+index d44314f..c62f8c2 100644
+--- a/port/src/libultra.c
++++ b/port/src/libultra.c
+@@ -249,7 +249,11 @@ void portPaceFrameTicks(u32 since, s32 frames)
+ 
+ #define PORT_MAX_THREADS 16
+ #define PORT_MAX_QUEUES  64
++#if defined(EVERCADE_DEVICE) || !defined(PLATFORM_64BIT)
++#define PORT_THREAD_STACK (2u * 1024u * 1024u)
++#else
+ #define PORT_THREAD_STACK (8u * 1024u * 1024u)
++#endif
+ 
+ typedef struct PortThread {
+     OSThread *os;       /* game-visible thread object */
+diff --git a/port/src/pccg.c b/port/src/pccg.c
+index ae2c1e5..bc31902 100644
+--- a/port/src/pccg.c
++++ b/port/src/pccg.c
+@@ -21,7 +21,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-extern void *malloc(unsigned long long size);
++extern void *malloc(size_t size);
+ extern int   snprintf(char *str, size_t maxsize, const char *format, ...);
+ 
+ #include "platform.h"
+diff --git a/port/src/pcmodels.c b/port/src/pcmodels.c
+index 1dd8525..6a610ec 100644
+--- a/port/src/pcmodels.c
++++ b/port/src/pcmodels.c
+@@ -23,7 +23,7 @@
+ 
+ /* D38: <stdlib.h>/<string.h> resolve to the decomp's N64 stubs via the
+  * include path; declare the host functions this file uses. */
+-extern void *malloc(unsigned long long size);
++extern void *malloc(size_t size);
+ extern int   snprintf(char *str, size_t maxsize, const char *format, ...);
+ 
+ #include "platform.h"
+diff --git a/port/src/port_addr.c b/port/src/port_addr.c
+index 9cc9596..cae74af 100644
+--- a/port/src/port_addr.c
++++ b/port/src/port_addr.c
+@@ -72,8 +72,10 @@ static void portAddrSelfTest(void)
+                         !portAddrIsMapped((void *)(B + PORT_ADDR_LOW_GUARD - 1u)));
+     ok &= portAddrCheck("in-window: DRAM V1",
+                         portAddrIsMapped((void *)(B + 0x70001234u)));
++#if UINTPTR_MAX > 0xFFFFFFFFu
+     ok &= portAddrCheck("in-window: above window",
+                         !portAddrIsMapped((void *)(B + (uintptr_t)PORT_ADDR_WINDOW)));
++#endif
+     if (g_portUseImageRel) {
+         ok &= portAddrCheck("host->n64 image",
+                             portHostToN64((void *)(g_portImageBase + 0x1234u)) == 0x40001234u);
+@@ -185,7 +187,11 @@ void portAddrInit(void)
+      * i.e. its address does not survive a u32 truncation. False on Linux
+      * (image at 0x20000000, inside the window), true on Windows (0x140000000)
+      * and macOS (0x1_00xxxxxx + slide). */
++#if UINTPTR_MAX > 0xFFFFFFFFu
+     g_portUseImageRel = (g_portImageBase >= (uintptr_t)PORT_ADDR_WINDOW) ? 1 : 0;
++#else
++    g_portUseImageRel = 0;
++#endif
+ 
+ #if PORT_ADDR_BASE != 0
+     {
+diff --git a/port/src/romconvert.c b/port/src/romconvert.c
+index 89008d6..d096caa 100644
+--- a/port/src/romconvert.c
++++ b/port/src/romconvert.c
+@@ -25,7 +25,7 @@
+ 
+ /* D38: <stdio.h>/<stdlib.h> resolve to the decomp's N64 stubs via the include
+  * path; declare the host functions this file uses. */
+-extern void *malloc(unsigned long long size);
++extern void *malloc(size_t size);
+ extern int snprintf(char *str, size_t maxsize, const char *format, ...);
+ 
+ #include "platform.h"
+diff --git a/port/src/romdata.c b/port/src/romdata.c
+index 995998d..4ce0b5e 100644
+--- a/port/src/romdata.c
++++ b/port/src/romdata.c
+@@ -22,7 +22,7 @@
+ 
+ /* D38: <stdio.h>/<stdlib.h> resolve to the decomp's N64 stubs via the include
+  * path; declare the host functions this file uses. */
+-extern void *malloc(unsigned long long size);
++extern void *malloc(size_t size);
+ extern int snprintf(char *str, size_t maxsize, const char *format, ...);
+ 
+ #include "platform.h"
+@@ -679,6 +679,7 @@ int romdataInit(void)
+     /* D34: derive the PE image base (any symbol's address with its low 32
+      * bits cleared) for the ANIM_DATA_* lvalues. Requires a 4GiB-aligned
+      * image base — always true for the default x64 PE base 0x140000000. */
++#if UINTPTR_MAX > 0xFFFFFFFFu
+     {
+         static char probe;
+         uintptr_t p = (uintptr_t)&probe;
+@@ -692,6 +693,11 @@ int romdataInit(void)
+         }
+         g_pc_animdata_base = (u8 *)hi;
+     }
++#else
++    /* On 32-bit hosts the low 32 bits of NULL are already zero, so
++     * (s32)&ANIM_DATA_x evaluates directly to the segment offset. */
++    g_pc_animdata_base = NULL;
++#endif
+ 
+     /* Try each candidate in the data dir, next to the exe, and in the CWD
+      * (the decomp repo ships baserom.<r>.z64 at the repo root). */
+@@ -1224,11 +1230,16 @@ void romdataFixupFont(u8 *blob, u32 n64Size)
+         o = f[5];
+         if (o != 0 && pixStart != 0 && o >= pixStart)
+             o = pcPixOff + (o - pixStart);
+-        /* D51: on PC pixeldata is a u64 at d+24 (fontchar needs 8-align,
++#if defined(PLATFORM_64BIT)
++        /* D51: on 64-bit PC pixeldata is a u64 at d+24 (fontchar needs 8-align,
+          * sizeof=32) — the N64 u32-at-d+20 layout does not hold. Write the
+          * offset into the pointer and zero-extend it. */
+         *(u32 *)(d + 24) = o;
+         *(u32 *)(d + 28) = 0;
++#else
++        /* On 32-bit hosts sizeof(struct fontchar) == 24 and pixeldata is at +20. */
++        *(u32 *)(d + 20) = o;
++#endif
+     }
+ }
+ 
+@@ -1319,11 +1330,13 @@ static void afWr32(struct afCtx *c, u32 off, u32 v)
+     c->dst[off + 3] = (u8)(v >> 24);
+ }
+ 
+-/* Zero-extended image-relative offset into an 8-byte pointer slot. */
++/* Image-relative offset into a native pointer slot (8B on 64-bit, 4B on 32-bit). */
+ static void afWrPtr(struct afCtx *c, u32 off, u32 value)
+ {
+     afWr32(c, off, value);
++#if defined(PLATFORM_64BIT)
+     c->dst[off + 4] = c->dst[off + 5] = c->dst[off + 6] = c->dst[off + 7] = 0;
++#endif
+ }
+ 
+ /* -1: invalid offset, 0: first visit, 1: already placed. */
+@@ -1478,6 +1491,7 @@ static void afFixupWaveTable(struct afCtx *c, u32 o)
+         loop = book = 0;
+     }
+ 
++#if defined(PLATFORM_64BIT)
+     u32 n = afReserve(c, 32);
+     if (!c->write)
+         return;
+@@ -1492,6 +1506,22 @@ static void afFixupWaveTable(struct afCtx *c, u32 o)
+     } else {
+         afWrPtr(c, n + 16, afPtr(c, loop));
+     }
++#else
++    u32 n = afReserve(c, 20);
++    if (!c->write)
++        return;
++    c->newOff[o] = n;
++    afWrPtr(c, n, base); /* stays an offset; rebased with `table` */
++    afWr32(c, n + 4, (u32)len);
++    c->dst[n + 8] = type;
++    c->dst[n + 9] = c->src[o + 9]; /* flags: identity */
++    if (type == 0) {
++        afWrPtr(c, n + 12, afPtr(c, loop));
++        afWrPtr(c, n + 16, afPtr(c, book));
++    } else {
++        afWrPtr(c, n + 12, afPtr(c, loop));
++    }
++#endif
+ }
+ 
+ static void afFixupSound(struct afCtx *c, u32 o)
+@@ -1530,6 +1560,7 @@ static void afFixupSound(struct afCtx *c, u32 o)
+     }
+     if (wt) afFixupWaveTable(c, wt);
+ 
++#if defined(PLATFORM_64BIT)
+     u32 n = afReserve(c, 32);
+     if (!c->write)
+         return;
+@@ -1540,6 +1571,18 @@ static void afFixupSound(struct afCtx *c, u32 o)
+     c->dst[n + 24] = c->src[o + 12]; /* pan/volume/flags: identity */
+     c->dst[n + 25] = c->src[o + 13];
+     c->dst[n + 26] = c->src[o + 14];
++#else
++    u32 n = afReserve(c, 16);
++    if (!c->write)
++        return;
++    c->newOff[o] = n;
++    afWrPtr(c, n, afPtr(c, env));
++    afWrPtr(c, n + 4, afPtr(c, km));
++    afWrPtr(c, n + 8, afPtr(c, wt));
++    c->dst[n + 12] = c->src[o + 12]; /* pan/volume/flags: identity */
++    c->dst[n + 13] = c->src[o + 13];
++    c->dst[n + 14] = c->src[o + 14];
++#endif
+ }
+ 
+ static void afFixupInst(struct afCtx *c, u32 o)
+@@ -1578,7 +1621,11 @@ static void afFixupInst(struct afCtx *c, u32 o)
+             afFixupSound(c, soff);
+     }
+ 
++#if defined(PLATFORM_64BIT)
+     u32 n = afReserve(c, 16 + 8u * (u32)scount);
++#else
++    u32 n = afReserve(c, 16 + 4u * (u32)scount);
++#endif
+     if (!c->write)
+         return;
+     c->newOff[o] = n;
+@@ -1587,7 +1634,11 @@ static void afFixupInst(struct afCtx *c, u32 o)
+     afWr16(c, n + 14, (u16)scount);
+     for (u32 i = 0; i < (u32)scount; i++) {
+         u32 soff = afRd32(c, o + 16 + 4 * i);
++#if defined(PLATFORM_64BIT)
+         afWrPtr(c, n + 16 + 8 * i, afPtr(c, soff));
++#else
++        afWrPtr(c, n + 16 + 4 * i, afPtr(c, soff));
++#endif
+     }
+ }
+ 
+@@ -1615,7 +1666,11 @@ static void afFixupBank(struct afCtx *c, u32 o)
+             afFixupInst(c, ioff);
+     }
+ 
++#if defined(PLATFORM_64BIT)
+     u32 n = afReserve(c, 16 + 8u * (u32)icount);
++#else
++    u32 n = afReserve(c, 12 + 4u * (u32)icount);
++#endif
+     if (!c->write)
+         return;
+     c->newOff[o] = n;
+@@ -1626,7 +1681,11 @@ static void afFixupBank(struct afCtx *c, u32 o)
+     afWrPtr(c, n + 8, afPtr(c, perc));
+     for (u32 i = 0; i < (u32)icount; i++) {
+         u32 ioff = afRd32(c, o + 12 + 4 * i);
++#if defined(PLATFORM_64BIT)
+         afWrPtr(c, n + 16 + 8 * i, afPtr(c, ioff));
++#else
++        afWrPtr(c, n + 12 + 4 * i, afPtr(c, ioff));
++#endif
+     }
+ }
+ 
+@@ -1651,7 +1710,11 @@ static u32 afWalk(struct afCtx *c)
+ 
+     /* The ALBankFile header must sit at image offset 0 (alBnkfNew rebases
+      * bankArray entries relative to the blob start), so reserve it first. */
++#if defined(PLATFORM_64BIT)
+     afReserve(c, 8 + 8u * (u32)c->bankCount);
++#else
++    afReserve(c, 4 + 4u * (u32)c->bankCount);
++#endif
+     for (s16 i = 0; i < c->bankCount; i++) {
+         u32 off = afRd32(c, 4 + 4 * (u32)i);
+         if (off)
+@@ -1663,7 +1726,11 @@ static u32 afWalk(struct afCtx *c)
+         afWr16(c, 2, (u16)c->bankCount);
+         for (s16 i = 0; i < c->bankCount; i++) {
+             u32 off = afRd32(c, 4 + 4 * (u32)i);
++#if defined(PLATFORM_64BIT)
+             afWrPtr(c, 8 + 8 * (u32)i, afPtr(c, off));
++#else
++            afWrPtr(c, 4 + 4 * (u32)i, afPtr(c, off));
++#endif
+         }
+     }
+ 
+diff --git a/port/src/sha1.c b/port/src/sha1.c
+index 1811b83..9f6f75b 100644
+--- a/port/src/sha1.c
++++ b/port/src/sha1.c
+@@ -13,7 +13,8 @@
+ #include "platform.h"
+ #include "sha1.h"
+ 
+-extern void *memcpy(void *to, const void *from, unsigned long long n);
++#include <stddef.h>
++extern void *memcpy(void *to, const void *from, size_t n);
+ 
+ /* K[round/20], FIPS 180-4 §5.1. */
+ static const u32 sha1K[4] = {
+diff --git a/src/game/image_bank.c b/src/game/image_bank.c
+index eca20b8..c6b424c 100644
+--- a/src/game/image_bank.c
++++ b/src/game/image_bank.c
+@@ -196,7 +196,7 @@ extern Gfx* globalDL_0x900;
+ extern Gfx* globalDL_0x9a8;
+ extern Gfx* globalDL_0xa50;
+ 
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+ /* D39 (docs/dev/findings.md): on N64 all 49 symbols above link inside the
+  * Globalimagetable segment at physical 0x02xxxxxx (ge007.ld), so
+  * `globalbank_rdram_offset + (u32)&sym` rebases each onto pGlobalimagetable.
+diff --git a/src/game/initunk_005450.c b/src/game/initunk_005450.c
+index 197a358..6e18c2e 100644
+--- a/src/game/initunk_005450.c
++++ b/src/game/initunk_005450.c
+@@ -38,7 +38,7 @@ void initModelHitEntryFreeList(void)
+         entries[i].prev = &entries[i - 1];
+     }
+ 
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+     // D40: N64 g_ModelHitEntriesPenultimate labels entry 598 of the pool; on PC the
+     // placeholder symbol is not emitted, so take the address directly.
+     ((ModelHitEntry *)g_ModelHitEntries)[MODELHITENTRIES_LEN - 1].prev = &entries[MODELHITENTRIES_LEN - 2];
+diff --git a/src/game/loadobjectmodel.c b/src/game/loadobjectmodel.c
+index 684b2ef..10ff3f0 100644
+--- a/src/game/loadobjectmodel.c
++++ b/src/game/loadobjectmodel.c
+@@ -49,7 +49,7 @@ s32 getposstan(struct coord3d *pos, StandTile *stan, f32 radius, struct coord3d
+ */
+ s32 sizepropdef(PropDefHeaderRecord *pdef)
+ {
+-#ifdef PORT
++#if defined(PORT) && defined(PLATFORM_64BIT)
+     /* D88.4: the offline Usetup*Z converter (tools_pc/d88_propdefs.py) rewrites
+      * every propDef record from its packed N64 image to its native PC struct
+      * layout -- pointer members widen 4->8B, so records that contain pointers
+@@ -196,7 +196,11 @@ s32 sizepropdef(PropDefHeaderRecord *pdef)
+         case PROPDEF_OBJECTIVE_DEPOSIT_OBJECT_IN_ROOM:
+             return 5;//return sizeof(GlassRecord) / 4;
+         case PROPDEF_OBJECTIVE_COPY_ITEM:
++#ifdef PORT
++            return 3; /* D88.4: real serialized size is 3 words, not 1 */
++#else
+             return 1;//return sizeof(GlassRecord) / 4;
++#endif
+         case PROPDEF_WATCH_MENU_OBJECTIVE_TEXT:
+             return 4;//return sizeof(GlassRecord) / 4;
+         case PROPDEF_LOCK_DOOR:
+diff --git a/src/game/objecthandler.c b/src/game/objecthandler.c
+index 03098e1..2c37140 100644
+--- a/src/game/objecthandler.c
++++ b/src/game/objecthandler.c
+@@ -4,7 +4,7 @@
+ #include "model.h"
+ 
+ // bss
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+ // D40: the N64 placeholder chain below (g_ModelHitEntries .. g_ModelHitEntriesPenultimate)
+ // forms one contiguous 600 x 20-byte ModelHitEntry pool in CODE.bss. On x86-64
+ // ModelHitEntry is 40 bytes (two pointer pairs), so initModelHitEntryFreeList()
+diff --git a/src/game/rsp.c b/src/game/rsp.c
+index f1555f5..794bc34 100644
+--- a/src/game/rsp.c
++++ b/src/game/rsp.c
+@@ -281,7 +281,7 @@ void rspGfxTaskStart(Gfx *firstGdl, Gfx *gdl, s32 arg2, OSMesg rspReplyMsg)
+     // Toggles the g_gfxTaskSettingsList to point to altnerate tasks.
+     // Depends on first assignment taking place (g_gfxTaskSettingsList = g_gfxTaskSettings[0]).
+     // Not a typo, but probably not best practice.
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+     // D32-class: the XOR idiom below truncates exe pointers to u32 on x86-64 and
+     // yields garbage; toggle explicitly (same semantics: list is always &[0] or &[1]).
+     g_gfxTaskSettingsList = (g_gfxTaskSettingsList == &g_gfxTaskSettings[0]) ? &g_gfxTaskSettings[1] : &g_gfxTaskSettings[0];
+diff --git a/src/memp.c b/src/memp.c
+index db164fa..2066576 100644
+--- a/src/memp.c
++++ b/src/memp.c
+@@ -82,7 +82,7 @@ void mempCheckMemflagTokens(s32 poolAreaStart, s32 poolAreaSize)
+     if (poolSizes.me == 0)
+     {
+         poolSizes.mf = 0;
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+         /* D36 (PC port): the PERMANENT bank must also hold the enlarged
+          * music heap (MUSIC_ALLOCATION_BYTES in src/music.c, 0x2E000 ->
+          * 0x32000 on x86-64 due to libaudio pointer bloat). Grow the bank on
+diff --git a/src/music.c b/src/music.c
+index 6645002..1ccb7e8 100644
+--- a/src/music.c
++++ b/src/music.c
+@@ -52,7 +52,7 @@
+  * allocated later from this heap need N64-equivalent headroom on top, so
+  * budget 0x38000 (init headroom ~19 KiB). PC only.
+  */
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+ #define MUSIC_ALLOCATION_BYTES   0x38000
+ #else
+ #define MUSIC_ALLOCATION_BYTES   0x2E000
+@@ -685,7 +685,7 @@ void musicSeqPlayerInit(void)
+     {
+         size = (u32)&_sfxtblSegmentRomStart - (u32)&_sfxctlSegmentRomStart;
+ 
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+         // D37: the PC-native bank image is larger than the ROM segment
+         // (4-byte packed offsets become 8-byte pointer slots); allocate the
+         // re-laid-out size, copy only the ROM bytes, then convert.
+@@ -708,7 +708,7 @@ void musicSeqPlayerInit(void)
+     {
+         size = (u32)&_instrumentstblSegmentRomStart - (u32)&_instrumentsctlSegmentRomStart;
+ 
+-#if defined(PLATFORM_64BIT)
++#if defined(PORT)
+         // D37: as above.
+         {
+             u32 romSize = size;
+-- 
+2.56.1
+

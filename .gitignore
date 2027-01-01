@@ -1,0 +1,22 @@
+# Nintendo game data must stay local.
+*.z64
+*.n64
+*.v64
+baserom*
+/rom/
+*.eep
+ge007.ini
+ge007.log
+ge007.prev.log
+ge007.crash.log
+logs/
+
+# Build output
+/build/
+/build/eversd/
+/build/goldeneye64-evercade-eversd.tar.gz
+goldeneye64-evercade-eversd.tar.gz
+/result
+/result-*
+/.direnv/
+/eversdk-build/

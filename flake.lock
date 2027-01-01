@@ -1,0 +1,80 @@
+{
+  "nodes": {
+    "eversdk": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1761380757,
+        "narHash": "sha256-lEvVGza67okjquU50Wk0SHRHz6r+UYTbG7ZKrJjXQZ0=",
+        "owner": "JohnnyonFlame",
+        "repo": "EverSDK",
+        "rev": "31c85e0cf43a637ce7fd4d8227dbbac79fb7c2b9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "JohnnyonFlame",
+        "repo": "EverSDK",
+        "rev": "31c85e0cf43a637ce7fd4d8227dbbac79fb7c2b9",
+        "type": "github"
+      }
+    },
+    "goldeneye-pc-port": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795903551,
+        "narHash": "sha256-9n99uj1Zv2oluLkG09sWZn+UVfw11uTI4WfmDRyZlnE=",
+        "owner": "jkdansereau",
+        "repo": "goldeneye-pc-port",
+        "rev": "10862b42d8f778d558e551a10069202970d09d2e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jkdansereau",
+        "repo": "goldeneye-pc-port",
+        "rev": "10862b42d8f778d558e551a10069202970d09d2e",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1688392541,
+        "narHash": "sha256-lHrKvEkCPTUO+7tPfjIcb7Trk6k31rz18vkyqmkeJfY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ea4c80b39be4c09702b0cb3b42eab59e2ba4f24b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ea4c80b39be4c09702b0cb3b42eab59e2ba4f24b",
+        "type": "github"
+      }
+    },
+    "nixpkgs-cacert": {
+      "locked": {
+        "lastModified": 1798585937,
+        "narHash": "sha256-cFFBlN1oB3vUYCTO5xXnLITRXejvLt/Nu7qx63hJFRs=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0a961f2ba865a8881a7689536f72d7a37a9b0c9b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0a961f2ba865a8881a7689536f72d7a37a9b0c9b",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "eversdk": "eversdk",
+        "goldeneye-pc-port": "goldeneye-pc-port",
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-cacert": "nixpkgs-cacert"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

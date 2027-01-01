@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: b-rodrigues <brodriguesco@protonmail.com>
+Date: Fri, 1 Jan 2027 21:20:00 +0100
+Subject: [PATCH 10/10] port: Evercade 8BitDo Ultimate 2C mapping and stick threshold
+
+- Register explicit Linux HID SDL_GameController mappings for 8BitDo
+  Ultimate 2C controllers (2dc8:301d and related PIDs) before opening
+  pads, fixing unmapped right stick and centered ABS_Z/ABS_RZ being
+  auto-mapped as held triggers (stuck Aim/R locking out walking).
+- Log each opened pad's active SDL_GameControllerMapping on Evercade.
+- Lower the Evercade Solitaire left-stick digital-step threshold from
+  16384 to 10000 so movement responds cleanly past the deadzone.
+- Include raw mapped L/R/trigger axes in GE_DEBUG_LOG input traces.
+---
+--- a/port/src/input.c
++++ b/port/src/input.c
+@@ -1328,6 +1328,13 @@
+             padDetectFamily(seat);   /* D471 */
+             sysLogPrintf(LOG_NOTE, "input: opened gamepad %d '%s' as seat %d (rumble %s)",
+                          i, SDL_GameControllerName(pads[seat]), seat, padRumbleOn[seat] ? "yes" : "no");
++#ifdef TARGET_EVERCADE
++            {
++                char *m = SDL_GameControllerMapping(pads[seat]);
++                sysLogPrintf(LOG_INFO, "[evercade] seat %d mapping: %s", seat, m ? m : "(null)");
++                if (m) SDL_free(m);
++            }
++#endif
+         }
+     }
+ 
+@@ -1796,6 +1803,31 @@
+ static int bindsVersion = 0; /* D380/D386: versioned migration of effective ini binds */
+ static int crouchMode = 1;   /* 0 = hold, 1 = toggle (latched crouch input); D556: toggle by default (existing ini values kept) */
+ 
++#ifdef TARGET_EVERCADE
++static void evercadeRegisterControllerMappings(void)
++{
++    /* EverSDK ships SDL 2.28.1 (2023), which predates the 8BitDo Ultimate 2C
++     * Linux HID mappings (2dc8:301d etc.). Without an explicit mapping SDL
++     * falls back to evdev auto-mapping, leaving rightx/righty unmapped and
++     * mapping centered ABS_Z/ABS_RZ onto lefttrigger/righttrigger (permanently
++     * holding Aim/R and locking out left-stick walking). */
++    static const char *const kMappings[] = {
++        "03009435c82d00001d30000011010000,8BitDo Ultimate 2C Wired Controller,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,",
++        "03000000c82d00001d30000011010000,8BitDo Ultimate 2C Wired Controller,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,",
++        "03000000c82d00001c30000011010000,8BitDo Ultimate 2C Wired Controller,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,",
++        "03000000c82d00001f30000011010000,8BitDo Ultimate 2C Wired Controller,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,",
++        "03000000c82d00000a31000011010000,8BitDo Ultimate 2C Wired Controller,a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,rightshoulder:b7,rightstick:b14,righttrigger:a4,rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Linux,",
++    };
++    int added = 0;
++    for (size_t i = 0; i < sizeof(kMappings) / sizeof(kMappings[0]); ++i) {
++        if (SDL_GameControllerAddMapping(kMappings[i]) >= 0) {
++            added++;
++        }
++    }
++    sysLogPrintf(LOG_INFO, "[evercade] registered %d built-in controller mapping(s)", added);
++}
++#endif
++
+ static void padMapSelfTest(void);
+ int inputInit(void)
+ {
+@@ -1805,6 +1837,9 @@
+                          SDL_GetError());
+         }
+     }
++#ifdef TARGET_EVERCADE
++    evercadeRegisterControllerMappings();
++#endif
+ 
+     /* D401: make BT PS4/PS5 pads report haptics (PD input.c:696-697). Must
+      * be set before the pads below are opened. */
+@@ -3373,10 +3408,18 @@
+              * the keyboard remap above), right stick becomes continuous
+              * natural look (replacing its old digital-C-button emulation),
+              * matching how the mouse now drives look continuously too. */
++#ifdef TARGET_EVERCADE
++            const int moveThresh = 10000;
++            if (ly < -moveThresh) button |= GE_CONT_E;   /* stick up = forward */
++            if (ly >  moveThresh) button |= GE_CONT_D;   /* stick down = back  */
++            if (lx < -moveThresh) button |= GE_CONT_C;   /* strafe left        */
++            if (lx >  moveThresh) button |= GE_CONT_F;   /* strafe right       */
++#else
+             if (ly < -RSTICK_THRESHOLD) button |= GE_CONT_E;   /* stick up = forward */
+             if (ly >  RSTICK_THRESHOLD) button |= GE_CONT_D;   /* stick down = back  */
+             if (lx < -RSTICK_THRESHOLD) button |= GE_CONT_C;   /* strafe left        */
+             if (lx >  RSTICK_THRESHOLD) button |= GE_CONT_F;   /* strafe right       */
++#endif
+ 
+             /* Wave A (v0.5.0): right-stick look -- per-stick deadzone (right),
+              * per-axis sensitivity (% of native, 100 = unchanged, re-clamped to
+@@ -3690,8 +3733,20 @@
+             s_lastSX = sx;
+             s_lastSY = sy;
+             s_dbgCount++;
+-            sysLogPrintf(LOG_INFO, "[evercade] input[%d] seat=%d btn=%04x stick=(%d,%d)",
+-                         s_dbgCount, padSeatForSlot(0), button, sx, sy);
++            SDL_GameController *dbgPad = slotPad(0);
++            if (dbgPad) {
++                sysLogPrintf(LOG_INFO, "[evercade] input[%d] seat=%d btn=%04x stick=(%d,%d) L=(%d,%d) R=(%d,%d) T=(%d,%d)",
++                             s_dbgCount, padSeatForSlot(0), button, sx, sy,
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_LEFTX),
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_LEFTY),
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_RIGHTX),
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_RIGHTY),
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_TRIGGERLEFT),
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT));
++            } else {
++                sysLogPrintf(LOG_INFO, "[evercade] input[%d] seat=%d btn=%04x stick=(%d,%d)",
++                             s_dbgCount, padSeatForSlot(0), button, sx, sy);
++            }
+         }
+     }
+ #endif

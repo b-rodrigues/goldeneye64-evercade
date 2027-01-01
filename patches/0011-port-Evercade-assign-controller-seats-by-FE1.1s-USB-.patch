@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: b-rodrigues <brodriguesco@protonmail.com>
+Date: Fri, 1 Jan 2027 21:31:00 +0100
+Subject: [PATCH 11/11] port: Evercade assign controller seats by FE1.1s USB port order
+
+- Resolve each SDL controller's /sys/class/input/<event>/device path
+  and reverse the Evercade VS/VS-R Terminus FE1.1s (1a40:0101) hub pin
+  order (hub port 4 -> P1, 3 -> P2, 2 -> P3, 1 -> P4).
+- Declare realpath() locally because port/shim/stdlib.h shadows the
+  host <stdlib.h> in C translation units.
+- Open newly detected controllers sorted by physical USB port and keep
+  seats ordered left-to-right outside a match (never shifting mid-match).
+- Log path and phys_port for each opened seat on Evercade.
+---
+--- a/port/src/input.c
++++ b/port/src/input.c
+@@ -69,11 +69,19 @@
+  * ------------------------------------------------------------------------
+  */
+ 
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE 1
++#endif
++
+ #include "camtrace.h"   /* D1216 */
+ #include "port_math.h"   /* real system math decls; see header for why */
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <limits.h>
++#ifndef PATH_MAX
++#define PATH_MAX 4096
++#endif
+ 
+ #include <SDL.h>
+ 
+@@ -1263,6 +1271,54 @@
+     return -1;
+ }
+ 
++#ifdef TARGET_EVERCADE
++/* port/shim/stdlib.h shadows the host <stdlib.h> in C TUs. */
++extern char *realpath(const char *path, char *resolved_path);
++
++/* Evercade VS / VS-R uses a Terminus FE1.1s (1a40:0101) 4-port USB 2.0 hub
++ * wired in reverse pin order across the front bezel:
++ *   hub port 4 (<B>-1.4) -> Physical Port 1 (sort key 0)
++ *   hub port 3 (<B>-1.3) -> Physical Port 2 (sort key 1)
++ *   hub port 2 (<B>-1.2) -> Physical Port 3 (sort key 2)
++ *   hub port 1 (<B>-1.1) -> Physical Port 4 (sort key 3) */
++static int evercadePhysicalUsbPortFromPath(const char *devPath)
++{
++    if (!devPath || !devPath[0]) return -1;
++    const char *base = strrchr(devPath, '/');
++    base = base ? (base + 1) : devPath;
++    if (!base[0]) return -1;
++    char sysLink[PATH_MAX];
++    snprintf(sysLink, sizeof(sysLink), "/sys/class/input/%s/device", base);
++    char resolved[PATH_MAX];
++    if (!realpath(sysLink, resolved)) return -1;
++    /* Loop over "/usb" occurrences so "/usb@ff600000/" is skipped and "/usb<B>/" matches. */
++    const char *search = resolved;
++    while ((search = strstr(search, "/usb")) != NULL) {
++        const char *busStart = search + 4;
++        const char *p = busStart;
++        while (*p >= '0' && *p <= '9') p++;
++        const size_t busLen = (size_t)(p - busStart);
++        if (busLen > 0 && busLen <= 16 && *p == '/') {
++            char prefix[64];
++            snprintf(prefix, sizeof(prefix), "/%.*s-1/%.*s-1.",
++                     (int)busLen, busStart, (int)busLen, busStart);
++            const char *hit = strstr(p, prefix);
++            if (hit) {
++                const size_t prefixLen = strlen(prefix);
++                const char portDigit = hit[prefixLen];
++                const char nextChar = hit[prefixLen + 1];
++                if (portDigit >= '1' && portDigit <= '4' &&
++                    (nextChar == '/' || nextChar == '.' || nextChar == ':' || nextChar == '\0')) {
++                    return 4 - (portDigit - '0');
++                }
++            }
++        }
++        search += 4;
++    }
++    return -1;
++}
++#endif
++
+ /* Seat table maintenance (DNEW-mp-1, see padInst above). Called at boot and on
+  * every rescan: drops detached pads, compacts outside a match, opens any new
+  * controller into the first free seat, then rebuilds the controller mask. */
+@@ -1307,13 +1363,39 @@
+ 
+     /* 3. open new controllers into the first free seat */
+     int n = SDL_NumJoysticks();
+-    for (int i = 0; i < n; ++i) {
++#ifdef TARGET_EVERCADE
++    struct { int sdlIdx; int physPort; int sortKey; } cand[16];
++    int nCand = 0;
++    for (int i = 0; i < n && nCand < 16; ++i) {
+         if (!SDL_IsGameController(i)) {
+             continue;
+         }
+         if (padSeatOf(SDL_JoystickGetDeviceInstanceID(i)) >= 0) {
+             continue;   /* already seated */
+         }
++#if SDL_VERSION_ATLEAST(2, 24, 0)
++        const char *jpath = SDL_JoystickPathForIndex(i);
++#else
++        const char *jpath = NULL;
++#endif
++        int phys = evercadePhysicalUsbPortFromPath(jpath);
++        cand[nCand].sdlIdx = i;
++        cand[nCand].physPort = phys;
++        cand[nCand].sortKey = (phys >= 0) ? phys : (100 + i);
++        nCand++;
++    }
++    for (int a = 0; a < nCand; ++a) {
++        for (int b = a + 1; b < nCand; ++b) {
++            if (cand[b].sortKey < cand[a].sortKey ||
++                (cand[b].sortKey == cand[a].sortKey && cand[b].sdlIdx < cand[a].sdlIdx)) {
++                __typeof__(cand[0]) tmp = cand[a];
++                cand[a] = cand[b];
++                cand[b] = tmp;
++            }
++        }
++    }
++    for (int c = 0; c < nCand; ++c) {
++        int i = cand[c].sdlIdx;
+         int seat = -1;
+         for (int s = 0; s < MAX_PADS; ++s) {
+             if (!pads[s]) { seat = s; break; }
+@@ -1323,20 +1405,104 @@
+         }
+         pads[seat] = SDL_GameControllerOpen(i);
+         if (pads[seat]) {
+-            padInst[seat] = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads[seat]));
++            SDL_Joystick *joy = SDL_GameControllerGetJoystick(pads[seat]);
++            padInst[seat] = SDL_JoystickInstanceID(joy);
+             padDetectRumble(seat);
+             padDetectFamily(seat);   /* D471 */
+             sysLogPrintf(LOG_NOTE, "input: opened gamepad %d '%s' as seat %d (rumble %s)",
+                          i, SDL_GameControllerName(pads[seat]), seat, padRumbleOn[seat] ? "yes" : "no");
+-#ifdef TARGET_EVERCADE
+             {
++#if SDL_VERSION_ATLEAST(2, 24, 0)
++                const char *jpath = joy ? SDL_JoystickPath(joy) : NULL;
++#else
++                const char *jpath = NULL;
++#endif
++                int phys = evercadePhysicalUsbPortFromPath(jpath);
+                 char *m = SDL_GameControllerMapping(pads[seat]);
+-                sysLogPrintf(LOG_INFO, "[evercade] seat %d mapping: %s", seat, m ? m : "(null)");
++                sysLogPrintf(LOG_INFO, "[evercade] seat %d path='%s' phys_port=%d mapping: %s",
++                             seat, jpath ? jpath : "(null)", phys >= 0 ? phys + 1 : -1, m ? m : "(null)");
+                 if (m) SDL_free(m);
+             }
++        }
++    }
++    if (!inMatch) {
++        /* Keep seats ordered by physical front-panel USB port outside a match
++         * (never shift seats mid-match). */
++        struct {
++            SDL_GameController *pad;
++            SDL_JoystickID inst;
++            int rumble;
++            int family;
++            int sortKey;
++            int origSeat;
++        } occ[MAX_PADS];
++        int nOcc = 0;
++        for (int s = 0; s < MAX_PADS; ++s) {
++            if (!pads[s]) continue;
++            SDL_Joystick *joy = SDL_GameControllerGetJoystick(pads[s]);
++#if SDL_VERSION_ATLEAST(2, 24, 0)
++            const char *jpath = joy ? SDL_JoystickPath(joy) : NULL;
++#else
++            const char *jpath = NULL;
+ #endif
++            int phys = evercadePhysicalUsbPortFromPath(jpath);
++            occ[nOcc].pad = pads[s];
++            occ[nOcc].inst = padInst[s];
++            occ[nOcc].rumble = padRumbleOn[s];
++            occ[nOcc].family = padFamily[s];
++            occ[nOcc].sortKey = (phys >= 0) ? phys : (100 + s);
++            occ[nOcc].origSeat = s;
++            nOcc++;
++        }
++        for (int a = 0; a < nOcc; ++a) {
++            for (int b = a + 1; b < nOcc; ++b) {
++                if (occ[b].sortKey < occ[a].sortKey ||
++                    (occ[b].sortKey == occ[a].sortKey && occ[b].origSeat < occ[a].origSeat)) {
++                    __typeof__(occ[0]) tmp = occ[a];
++                    occ[a] = occ[b];
++                    occ[b] = tmp;
++                }
++            }
++        }
++        for (int s = 0; s < MAX_PADS; ++s) {
++            if (s < nOcc) {
++                pads[s] = occ[s].pad;
++                padInst[s] = occ[s].inst;
++                padRumbleOn[s] = occ[s].rumble;
++                padFamily[s] = occ[s].family;
++            } else {
++                pads[s] = NULL;
++                padInst[s] = -1;
++                padRumbleOn[s] = 0;
++                padFamily[s] = PADFAM_XBOX;
++            }
++        }
++    }
++#else
++    for (int i = 0; i < n; ++i) {
++        if (!SDL_IsGameController(i)) {
++            continue;
++        }
++        if (padSeatOf(SDL_JoystickGetDeviceInstanceID(i)) >= 0) {
++            continue;   /* already seated */
++        }
++        int seat = -1;
++        for (int s = 0; s < MAX_PADS; ++s) {
++            if (!pads[s]) { seat = s; break; }
++        }
++        if (seat < 0) {
++            break;      /* all seats taken */
++        }
++        pads[seat] = SDL_GameControllerOpen(i);
++        if (pads[seat]) {
++            padInst[seat] = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads[seat]));
++            padDetectRumble(seat);
++            padDetectFamily(seat);   /* D471 */
++            sysLogPrintf(LOG_NOTE, "input: opened gamepad %d '%s' as seat %d (rumble %s)",
++                         i, SDL_GameControllerName(pads[seat]), seat, padRumbleOn[seat] ? "yes" : "no");
+         }
+     }
++#endif
+ 
+     /* 4. controller mask: seat bits, shifted up one when keyboard/mouse is P1 */
+     int seatMask = 0;

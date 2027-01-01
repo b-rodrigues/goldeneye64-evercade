@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: b-rodrigues <brodriguesco@protonmail.com>
+Date: Fri, 1 Jan 2027 21:35:00 +0100
+Subject: [PATCH 12/12] port: Evercade hold HOME 3s to toggle dual-stick and traditional controls
+
+- Track per-seat HOME (Guide) press duration via SDL_GetTicks().
+- Short press (< 3s, fired on release) toggles the Options Overlay
+  without firing when the user holds HOME.
+- Holding HOME for 3 seconds toggles the player's control style between
+  Dual-Stick (1.2 Solitaire) and Traditional single-stick/D-pad (1.1
+  Honey), pulses rumble if supported, logs the change, and displays an
+  in-stage HUD message via hudmsgBottomShow().
+---
+--- a/port/src/input.c
++++ b/port/src/input.c
+@@ -113,6 +113,9 @@
+ /* gun.c: native weapon-switch entry points (not exposed in gun.h). */
+ extern ITEM_IDS get_next_weapon_in_cycle_for_hand(GUNHAND hand, s32 direction);
+ extern void gunRequestHandWeaponChange(enum GUNHAND hand, s32 nextWeapon, s32 cycleDirection);
++#ifdef TARGET_EVERCADE
++extern void hudmsgBottomShow(char *mess);
++#endif
+ 
+ /* N64 button bits (from PR/os.h -- duplicated here to avoid pulling os.h,
+  * whose `u8 errno;` field collides with <errno.h>'s macro). */
+@@ -2287,10 +2290,67 @@
+ }
+ #endif
+ 
++#ifdef TARGET_EVERCADE
++#define EVERCADE_GUIDE_HOLD_MS 3000u
++static Uint32 s_evercadeGuideDownMs[MAX_PADS];
++static int s_evercadeGuideLongFired[MAX_PADS];
++static int s_evercadeGuideTap[MAX_PADS];
++static const char *s_evercadeHudToast = NULL;
++
++static void evercadeUpdateGuideButtons(void)
++{
++    const Uint32 now = SDL_GetTicks();
++    for (int s = 0; s < MAX_PADS; ++s) {
++        if (!pads[s]) {
++            s_evercadeGuideDownMs[s] = 0;
++            s_evercadeGuideLongFired[s] = 0;
++            s_evercadeGuideTap[s] = 0;
++            continue;
++        }
++        const int guideNow = SDL_GameControllerGetButton(pads[s], SDL_CONTROLLER_BUTTON_GUIDE) ? 1 : 0;
++        if (guideNow) {
++            if (!s_evercadeGuideDownMs[s]) {
++                s_evercadeGuideDownMs[s] = now ? now : 1u;
++                s_evercadeGuideLongFired[s] = 0;
++            } else if (!s_evercadeGuideLongFired[s] &&
++                       (Uint32)(now - s_evercadeGuideDownMs[s]) >= EVERCADE_GUIDE_HOLD_MS) {
++                s_evercadeGuideLongFired[s] = 1;
++                const int slot = evercadeIsMpContext() ? s : 0;
++                controlScheme = 0;
++                const int toDual = !styleIsSolitare(slot);
++                if (toDual) {
++                    naturalPitchMode = 1;
++                    padPreset[slot] = 0; /* 1.1 Jinx -> SOLITARE (left move, right look) */
++                } else {
++                    padPreset[slot] = 1; /* 1.2 Christmas -> HONEY (single-stick / traditional) */
++                }
++                sysLogPrintf(LOG_INFO, "[evercade] seat %d (P%d) control mode -> %s",
++                             s, slot + 1, toDual ? "DUAL STICK" : "TRADITIONAL");
++                if (padRumbleOn[s]) {
++                    SDL_GameControllerRumble(pads[s], 0x8000, 0x8000, 180);
++                }
++                if (!inputMpSplit() && current_menu == GE_MENU_RUN_STAGE) {
++                    s_evercadeHudToast = toDual ? "CONTROLS: DUAL STICK" : "CONTROLS: TRADITIONAL";
++                }
++            }
++        } else if (s_evercadeGuideDownMs[s]) {
++            if (!s_evercadeGuideLongFired[s]) {
++                s_evercadeGuideTap[s] = 1;
++            }
++            s_evercadeGuideDownMs[s] = 0;
++            s_evercadeGuideLongFired[s] = 0;
++        }
++    }
++}
++#endif
++
+ void inputUpdate(void)
+ {
+     if (SDL_AtomicSet(&s_rescanReq, 0)) inputRescanPads();   /* D450 */
+     SDL_GameControllerUpdate();
++#ifdef TARGET_EVERCADE
++    evercadeUpdateGuideButtons();
++#endif
+ #ifdef EVERCADE_DEVICE
+     {
+         static int s_lastNumJoys = -1;
+@@ -2928,12 +2988,15 @@
+             int closeNow = 0;
+             for (int i = 0; i < MAX_PADS; i++) {
+ #ifdef TARGET_EVERCADE
+-                int selNow = pads[i] ? SDL_GameControllerGetButton(pads[i], SDL_CONTROLLER_BUTTON_GUIDE) : 0;
++                if (s_evercadeGuideTap[i]) {
++                    s_evercadeGuideTap[i] = 0;
++                    if (i == own) closeNow = 1;
++                }
+ #else
+                 int selNow = pads[i] ? SDL_GameControllerGetButton(pads[i], SDL_CONTROLLER_BUTTON_BACK) : 0;
+-#endif
+                 if (i == own && selNow && !padSelectPrev[i]) closeNow = 1;
+                 padSelectPrev[i] = selNow;
++#endif
+             }
+             if (closeNow) optionsOverlayToggle();
+         }
+@@ -3733,12 +3796,20 @@
+                 s_exitChordFrames[seat] = 0;
+             }
+ 
+-            int guideNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE);
+-            if (guideNow && !padSelectPrev[seat] && !optionsOverlayIsOpen()) {
++            if (s_evercadeGuideTap[seat] && !optionsOverlayIsOpen()) {
++                s_evercadeGuideTap[seat] = 0;
+                 s_ovOwner = seat;
+                 optionsOverlayToggle();
+             }
+-            padSelectPrev[seat] = guideNow;
++            if (idx == 0 && s_evercadeHudToast != NULL) {
++                if (!inputMpSplit() && g_CurrentPlayer && current_menu == GE_MENU_RUN_STAGE) {
++                    char msg[48];
++                    strncpy(msg, s_evercadeHudToast, sizeof(msg) - 1);
++                    msg[sizeof(msg) - 1] = '\0';
++                    hudmsgBottomShow(msg);
++                }
++                s_evercadeHudToast = NULL;
++            }
+         }
+ #else
+         /* Select (BACK) opens the F10 options overlay -- the gamepad

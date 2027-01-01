@@ -1,0 +1,27 @@
+From: Antigravity <noreply@local>
+Subject: [PATCH] snd: fix 32-bit ALInstrumentAlt_s soundArray off-by-one
+
+On 64-bit, ALInstrumentAlt_s.soundArray is padded to offset 16 (matching
+ALInstrument), so D206 subtracted 1 from soundIndex. On 32-bit ARM,
+ALSound * is 4-byte aligned, keeping soundArray at offset 12 (aliasing
+bendRange/soundCount), so subtracting 1 shifts every SFX down by 1 slot.
+Cast to ALInstrument * before indexing soundArray[soundIndex - 1].
+
+---
+ src/snd.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+--- a/src/snd.c
++++ b/src/snd.c
+@@ -1106,7 +1106,10 @@
+          * expression also serves the retrigger chain (`soundIndex` recomputed
+          * at the bottom of this loop from `keyMap->velocityMin`), whose values
+          * live in the same 1-based space. See docs/dev/findings.md D206. */
+-        sound = (soundBank->instArray[0]->soundArray[soundIndex - 1]);
++        /* Evercade 32-bit fix: ALInstrumentAlt_s puts soundArray at offset 12 on
++         * 32-bit (4B ptr alignment) vs offset 16 on 64-bit. Cast to ALInstrument *
++         * so soundArray is always at offset 16 matching romdata.c afFixupInst(). */
++        sound = (((ALInstrument *)soundBank->instArray[0])->soundArray[soundIndex - 1]);
+ 
+         /* D202 diag probe (temporary): trace which soundIndex resolves to
+          * which ALSound*, to root-cause the M-52 "wrong sample plays"

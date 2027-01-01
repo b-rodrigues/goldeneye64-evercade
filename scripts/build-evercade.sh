@@ -39,8 +39,11 @@ set(EVERSDK_TOOLCHAIN "${EVERSDK}/toolchain")
 set(CMAKE_SYSROOT "\${EVERSDK_TOOLCHAIN}/arm-linux-gnueabihf/sysroot")
 set(CMAKE_C_COMPILER   "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc")
 set(CMAKE_CXX_COMPILER "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-g++")
-set(CMAKE_C_FLAGS_INIT   "-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard")
-set(CMAKE_CXX_FLAGS_INIT "-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard")
+# Use -mfpu=fp-armv8 (hardware VFPv5 without NEON auto-vectorization) so GCC does
+# not emit alignment-trapping NEON vld1/vst1 :64/:128 instructions against
+# 4-byte-aligned N64 DRAM display-list/model/level buffers (SIGBUS BUS_ADRALN).
+set(CMAKE_C_FLAGS_INIT   "-mcpu=cortex-a53 -mfpu=fp-armv8 -mfloat-abi=hard")
+set(CMAKE_CXX_FLAGS_INIT "-mcpu=cortex-a53 -mfpu=fp-armv8 -mfloat-abi=hard")
 set(CMAKE_AR                  "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ar" CACHE FILEPATH "ar")
 set(CMAKE_RANLIB              "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ranlib" CACHE FILEPATH "ranlib")
 set(CMAKE_C_COMPILER_AR       "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ar" CACHE FILEPATH "c-ar")

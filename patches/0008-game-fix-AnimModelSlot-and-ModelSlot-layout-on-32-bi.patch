@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: b-rodrigues <brodriguesco@protonmail.com>
+Date: Fri, 1 Jan 2027 19:15:00 +0100
+Subject: [PATCH 8/9] game: fix AnimModelSlot and ModelSlot layout on 32-bit ARM
+
+On 32-bit hosts sizeof(struct Model) pointers sit at N64 offsets
+(obj@0x08, datas@0x10) instead of 64-bit offsets (obj@0x10, datas@0x20).
+Using the 64-bit pad28 formula made AnimModelSlot 4 bytes smaller than
+struct Model, so each allocated guard slot zeroed the previous guard's
+anim_translation_scale at 0xB8 and dropped enemies waist-deep into the
+ground.
+---
+--- a/src/game/objecthandler.h
++++ b/src/game/objecthandler.h
+@@ -1,5 +1,8 @@
+ #ifndef _OBJECTHANDLER_
+ #define _OBJECTHANDLER_
++#ifdef PORT
++#include <stdint.h>
++#endif
+ #include <ultra64.h>
+ #include <bondtypes.h>
+ #include <image.h>
+@@ -16,7 +19,7 @@
+     s32 unk0C;
+ };
+ 
+-#ifdef PORT
++#if defined(PORT) && (UINTPTR_MAX > 0xFFFFFFFFu)
+ /* PC port (D53.2): the game type-puns these slot structs with struct Model —
+  * model.c does `(Model *)&g_ModelSlots[i]` / `(Model *)&g_AnimModelSlots[i]`
+  * and reads/writes Model fields through the slot storage. On N64 the punned
+@@ -61,6 +64,29 @@
+     void *unk10;                 /* 0x20 — Model.datas (RW-data pool pointer) */
+     char pad28[sizeof(struct Model) - 0x28]; /* rest of the punned Model */
+ };
++#elif defined(PORT)
++/* 32-bit PC/Evercade port (armhf): pointers are 4 bytes, so Model fields sit
++ * at N64 offsets (rwdatalen@0x02, chr@0x04, obj@0x08, render_pos@0x0C,
++ * datas@0x10) while the full struct Model spans sizeof(struct Model) bytes. */
++struct AnimModelSlot {
++    s16   unk00;                 /* 0x00 */
++    s16   unk02;                 /* 0x02 — Model.rwdatalen */
++    s32   unk04;                 /* 0x04 — Model.chr */
++    s32   unk08;                 /* 0x08 — Model.obj (in-use flag) */
++    s32   unk0c;                 /* 0x0C — Model.render_pos */
++    void *unk10;                 /* 0x10 — Model.datas (RW-data pool pointer) */
++    char  pad14[sizeof(struct Model) - 0x14]; /* rest of the punned Model */
++};
++
++struct ModelSlot {
++    s16   unk00;                 /* 0x00 */
++    s16   unk02;                 /* 0x02 — Model.rwdatalen */
++    s32   unk04;                 /* 0x04 — Model.chr */
++    s32   unk08;                 /* 0x08 — Model.obj (in-use flag) */
++    s32   unk0c;                 /* 0x0C — Model.render_pos */
++    void *unk10;                 /* 0x10 — Model.datas (RW-data pool pointer) */
++    char  pad14[sizeof(struct Model) - 0x14]; /* rest of the punned Model */
++};
+ #else
+ struct AnimModelSlot {
+     s16 unk00;
+@@ -129,6 +155,19 @@
+ };
+ #endif
+ 
++#if defined(PORT) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(struct AnimModelSlot) == sizeof(struct Model),
++               "AnimModelSlot size must match struct Model");
++_Static_assert(sizeof(struct ModelSlot) == sizeof(struct Model),
++               "ModelSlot size must match struct Model");
++_Static_assert(__builtin_offsetof(struct AnimModelSlot, unk02) == __builtin_offsetof(struct Model, rwdatalen),
++               "AnimModelSlot.unk02 must match Model.rwdatalen");
++_Static_assert(__builtin_offsetof(struct AnimModelSlot, unk08) == __builtin_offsetof(struct Model, obj),
++               "AnimModelSlot.unk08 must match Model.obj");
++_Static_assert(__builtin_offsetof(struct AnimModelSlot, unk10) == __builtin_offsetof(struct Model, datas),
++               "AnimModelSlot.unk10 must match Model.datas");
++#endif
++
+ extern struct AnimModelSlot *g_AnimModelSlots;
+ extern struct ModelSlot *g_ModelSlots;
+ 

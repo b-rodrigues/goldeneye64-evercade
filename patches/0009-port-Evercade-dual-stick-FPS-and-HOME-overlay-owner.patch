@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: b-rodrigues <brodriguesco@protonmail.com>
+Date: Fri, 1 Jan 2027 19:16:00 +0100
+Subject: [PATCH 9/9] port: Evercade dual-stick FPS defaults and HOME overlay owner
+
+- Default NaturalPitch=1 (1.2 Solitaire: left stick move/strafe, right
+  stick analog look/aim) on Evercade, with a one-time Input.DefaultsRev
+  migration from early builds that saved NaturalPitch=0.
+- Adjust Evercade D-pad/shoulder gameplay mapping for Solitaire mode so
+  it stays playable without conflicting with B/Crouch or Select.
+- Set s_ovOwner/padSelectPrev/s_exitChordFrames by physical SDL seat
+  instead of N64 slot index, and fall back to s_evercadeSoloSeat in
+  inputOverlayOwnerPad(), fixing HOME overlay navigation on Port 1 pads.
+---
+--- a/port/src/input.c
++++ b/port/src/input.c
+@@ -430,6 +430,9 @@
+ int inputOverlayOwnerPad(void)
+ {
+     if (s_ovOwner >= 0 && s_ovOwner < MAX_PADS && pads[s_ovOwner]) return s_ovOwner;
++#ifdef TARGET_EVERCADE
++    if (s_evercadeSoloSeat >= 0 && s_evercadeSoloSeat < MAX_PADS && pads[s_evercadeSoloSeat]) return s_evercadeSoloSeat;
++#endif
+     for (int i = 0; i < MAX_PADS; i++)
+         if (pads[i]) return i;
+     return 0;
+@@ -487,7 +490,7 @@
+     [PA_AIM]     = { "Aim",        "Aim",              "lefttrigger" },
+     [PA_USE]     = { "Use",        "Use / action",     "a" },
+     [PA_RELOAD]  = { "Reload",     "Reload",           "x" },
+-    [PA_CROUCH]  = { "Crouch",     "Crouch",           "b" },
++    [PA_CROUCH]  = { "Crouch",     "Crouch",           "b,leftstick,rightstick" },
+     [PA_NEXTWPN] = { "NextWeapon", "Next weapon",      "y" },
+     [PA_PREVWPN] = { "PrevWeapon", "Previous weapon",  "none" },
+     [PA_GADGET]  = { "Gadget",     "Cycle gadget",     "none" },
+@@ -539,11 +542,7 @@
+  * control style for continuous analog pitch;
+  * 0 = legacy 1.1/HONEY + D166 digital pulse.
+  * (D498: declared here so the stick-style helpers below can read it.) */
+-#ifdef TARGET_EVERCADE
+-static int naturalPitchMode = 0;                 /* Input.NaturalPitch (HONEY 1.1 default for D-pad VS-R) */
+-#else
+-static int naturalPitchMode = 1;                 /* Input.NaturalPitch */
+-#endif
++static int naturalPitchMode = 1;                 /* Input.NaturalPitch (modern dual-stick FPS default) */
+ static int controlScheme = 0;                    /* D513 Input.ControlScheme: 0 Modern (port forces the style), 1 OG (the game's own selection is honoured) */
+ /* D513 accessor (#145): watchsettings.c gates D564's pin of the game's own
+  * "Look up/down" value on this: in the Modern scheme the port's Invert
+@@ -1840,6 +1839,14 @@
+         if (padDeadzoneR == 7000) padDeadzoneR = STICK_DEADZONE;
+         inputDefaultsRev = 1;
+     }
++#ifdef TARGET_EVERCADE
++    if (inputDefaultsRev < 2) {
++        /* Migrate early Evercade builds (which saved NaturalPitch=0) to
++         * modern dual-stick FPS controls (left stick move, right stick look). */
++        naturalPitchMode = 1;
++        inputDefaultsRev = 2;
++    }
++#endif
+     if (getenv("GE_BINDPROBE")) inputBindingProbe();
+ 
+     sysLogPrintf(LOG_INFO, "input: PC bindings, crouch mode %s",
+@@ -3456,14 +3463,15 @@
+         }
+ 
+ #ifdef TARGET_EVERCADE
+-        /* Evercade VS-R (d-pad only, no analog sticks):
+-         *   D-pad      -> N64 analog stick (move/turn in HONEY 1.1; aim in aim mode; menu nav)
+-         *   L1 / R1    -> C-Left / C-Right (strafe left / right)
+-         *   Select     -> C-Up (look up / zoom)
+-         *   B          -> C-Down (look down / crouch in gameplay)
+-         *   Home/Guide -> Open / close the in-game Options Overlay
++        /* Evercade VS-R (dual-stick modern FPS default, plus D-pad fallback):
++         *   Left stick  -> Move / strafe (SOLITARE) or menu nav
++         *   Right stick -> Analog look / aim (yaw + pitch)
++         *   D-pad       -> Move/turn in SOLITARE, stick in HONEY/menus
++         *   L1 / R1     -> Strafe left / right (C-Left / C-Right)
++         *   Home/Guide  -> Open / close the in-game Options Overlay
+          *   Select+Start (~1.5s) -> Clean exit to Evercade menu */
+         {
++            const int seat   = padSeatForSlot(idx);
+             const int dUp    = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_UP);
+             const int dDown  = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+             const int dLeft  = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+@@ -3475,36 +3483,53 @@
+             const int bBtn   = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_B);
+             const int faceOk = (idx == 0 || inputMpSplit()) && inputCanUseGameplayActions(padMenuMode);
+ 
+-            if (dLeft)  sx = -STICK_MAX;
+-            if (dRight) sx =  STICK_MAX;
+-            if (dUp)    sy =  STICK_MAX;
+-            if (dDown)  sy = -STICK_MAX;
+-            button &= ~(GE_CONT_UP | GE_CONT_DOWN | GE_CONT_LEFT | GE_CONT_RIGHT);
+-
+-            if (faceOk) {
+-                if (l1)     button |= GE_CONT_C; /* Strafe left  (C-Left) */
+-                if (r1)     button |= GE_CONT_F; /* Strafe right (C-Right) */
+-                if (selBtn) button |= GE_CONT_E; /* Look up / zoom (C-Up) */
+-                if (bBtn)   button |= GE_CONT_D; /* Look down / crouch (C-Down) */
++            if (padMenuMode) {
++                if (dLeft)  sx = -STICK_MAX;
++                if (dRight) sx =  STICK_MAX;
++                if (dUp)    sy =  STICK_MAX;
++                if (dDown)  sy = -STICK_MAX;
++                button &= ~(GE_CONT_UP | GE_CONT_DOWN | GE_CONT_LEFT | GE_CONT_RIGHT);
++            } else if (!controlScheme && styleIsSolitare(idx)) {
++                if (dUp)            button |= GE_CONT_E; /* Walk forward */
++                if (dDown)          button |= GE_CONT_D; /* Walk backward */
++                if (dLeft  && !sx)  sx = -STICK_MAX;     /* Turn left */
++                if (dRight && !sx)  sx =  STICK_MAX;     /* Turn right */
++                button &= ~(GE_CONT_UP | GE_CONT_DOWN | GE_CONT_LEFT | GE_CONT_RIGHT);
++                if (faceOk) {
++                    if (l1) button |= GE_CONT_C; /* Strafe left  (C-Left) */
++                    if (r1) button |= GE_CONT_F; /* Strafe right (C-Right) */
++                }
++            } else {
++                if (dLeft)  sx = -STICK_MAX;
++                if (dRight) sx =  STICK_MAX;
++                if (dUp)    sy =  STICK_MAX;
++                if (dDown)  sy = -STICK_MAX;
++                button &= ~(GE_CONT_UP | GE_CONT_DOWN | GE_CONT_LEFT | GE_CONT_RIGHT);
++                if (faceOk) {
++                    if (l1)     button |= GE_CONT_C; /* Strafe left  (C-Left) */
++                    if (r1)     button |= GE_CONT_F; /* Strafe right (C-Right) */
++                    if (selBtn) button |= GE_CONT_E; /* Look up / zoom (C-Up) */
++                    if (bBtn)   button |= GE_CONT_D; /* Look down / crouch (C-Down) */
++                }
+             }
+ 
+             static int s_exitChordFrames[MAX_PADS] = { 0 };
+             if (selBtn && stBtn) {
+-                if (++s_exitChordFrames[idx] >= 90) {
++                if (++s_exitChordFrames[seat] >= 90) {
+                     sysLogPrintf(LOG_INFO, "[evercade] Select+Start held; exiting cleanly");
+                     videoRequestQuit("Evercade Select+Start exit chord");
+-                    s_exitChordFrames[idx] = 0;
++                    s_exitChordFrames[seat] = 0;
+                 }
+             } else {
+-                s_exitChordFrames[idx] = 0;
++                s_exitChordFrames[seat] = 0;
+             }
+ 
+             int guideNow = SDL_GameControllerGetButton(pad, SDL_CONTROLLER_BUTTON_GUIDE);
+-            if (guideNow && !padSelectPrev[idx] && !optionsOverlayIsOpen()) {
+-                s_ovOwner = idx;
++            if (guideNow && !padSelectPrev[seat] && !optionsOverlayIsOpen()) {
++                s_ovOwner = seat;
+                 optionsOverlayToggle();
+             }
+-            padSelectPrev[idx] = guideNow;
++            padSelectPrev[seat] = guideNow;
+         }
+ #else
+         /* Select (BACK) opens the F10 options overlay -- the gamepad
+@@ -5281,7 +5306,7 @@
+     configRegisterInt("Input.PadDeadzone", &padDeadzone, 0, 30000);  /* legacy; Wave A migrates to L/R */
+     configRegisterInt("Input.PadDeadzoneL", &padDeadzoneL, 0, 30000);  /* Wave A: left (movement) stick */
+     configRegisterInt("Input.PadDeadzoneR", &padDeadzoneR, 0, 30000);  /* Wave A: right (look) stick */
+-    configRegisterInt("Input.DefaultsRev", &inputDefaultsRev, 0, 1);   /* D546 */
++    configRegisterInt("Input.DefaultsRev", &inputDefaultsRev, 0, 2);   /* D546 / Evercade rev 2 */
+     configRegisterInt("Input.PadLookSensX", &padLookSensX, 25, 200);   /* Wave A: look horizontal sensitivity (%) */
+     configRegisterInt("Input.PadLookSensY", &padLookSensY, 25, 200);   /* Wave A: look vertical (pitch) sensitivity (%) */
+     configRegisterInt("Input.PadSouthpaw", &padSouthpaw, 0, 1);        /* Wave A: swap fire/grenade triggers */

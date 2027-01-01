@@ -74,16 +74,17 @@ cat > "${OUT_DIR}/game/ge007.json" <<'JSON'
     "romDescription": "Native GoldenEye 007 port for Evercade VS-R.",
     "romMapping": {
         "a": "Use / Interact",
-        "b": "C-Down (Look Down / Crouch)",
+        "b": "Crouch",
         "x": "Reload",
         "y": "Next Weapon",
-        "dpad": "Move / Turn (Aim)",
-        "select": "C-Up (Look Up / Zoom)",
+        "dpad": "Move / Turn (Menus: Navigate)",
+        "select": "Select+Start: Exit",
         "start": "Start (Watch / Pause)",
-        "l1": "C-Left (Strafe Left)",
-        "l2": "R (Aim Mode)",
-        "r1": "C-Right (Strafe Right)",
-        "r2": "Z (Fire)"
+        "home": "Options Overlay",
+        "l1": "Strafe Left",
+        "l2": "Aim Mode",
+        "r1": "Strafe Right",
+        "r2": "Fire"
     }
 }
 JSON

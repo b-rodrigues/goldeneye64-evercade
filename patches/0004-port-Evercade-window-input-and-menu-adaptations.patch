@@ -1,22 +1,34 @@
-From 9b5e41d4241c234331d7ba939c1b44a889e08707 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Bruno <bruno@localhost>
-Date: Fri, 1 Jan 2027 14:50:48 +0100
-Subject: [PATCH 4/4] port: Evercade window, input and menu adaptations
+Date: Fri, 1 Jan 2027 14:55:00 +0100
+Subject: [PATCH 4/6] port: Evercade window, input, and menu adaptations
 
 ---
- port/src/input.c          | 219 ++++++++++++++++++++++++++++++++++++++
- port/src/main.c           |   7 ++
- port/src/optionsoverlay.c |  18 ++++
- port/src/system.c         |  14 ++-
- port/src/updatecheck.c    |   3 +
- port/src/video.c          |  25 +++++
- 6 files changed, 285 insertions(+), 1 deletion(-)
-
 diff --git a/port/src/input.c b/port/src/input.c
-index 44b6086..2bd65a5 100644
+index 44b6086..81cc596 100644
 --- a/port/src/input.c
 +++ b/port/src/input.c
-@@ -462,6 +462,17 @@ enum { PA_FIRE, PA_AIM, PA_USE, PA_RELOAD, PA_CROUCH, PA_NEXTWPN, PA_PREVWPN,
+@@ -361,10 +361,19 @@ static int inputMpPadsOwnP1(void)
+ {
+     return inputMpSplit() && (mpRoute() & MPR_PADSP1) != 0;
+ }
++#ifdef TARGET_EVERCADE
++static int s_evercadeSoloSeat = 0;
++#endif
+ static SDL_GameController *slotPad(int idx)
+ {
+     if (idx < 0 || idx >= MAX_PADS) return NULL;
+     if (inputMpSplit() && inputMpKbmP1()) return idx == 0 ? NULL : pads[idx - 1];
++#ifdef TARGET_EVERCADE
++    if (idx == 0 && !inputMpSplit() && s_evercadeSoloSeat >= 0 &&
++        s_evercadeSoloSeat < MAX_PADS && pads[s_evercadeSoloSeat]) {
++        return pads[s_evercadeSoloSeat];
++    }
++#endif
+     return pads[idx];
+ }
+ 
+@@ -462,6 +471,17 @@ enum { PA_FIRE, PA_AIM, PA_USE, PA_RELOAD, PA_CROUCH, PA_NEXTWPN, PA_PREVWPN,
  /* Jinx 1.1 (D394) = def. Fire/Aim analog triggers act in any state; every
   * digital source only acts while a stage is playable (facePlayable). */
  static const struct { const char *key; const char *label; const char *def; } kPadAct[PA_COUNT] = {
@@ -34,7 +46,7 @@ index 44b6086..2bd65a5 100644
      [PA_FIRE]    = { "Fire",       "Fire",             "righttrigger" },
      [PA_AIM]     = { "Aim",        "Aim",              "lefttrigger,leftshoulder" },
      [PA_USE]     = { "Use",        "Use / action",     "a" },
-@@ -471,6 +482,7 @@ static const struct { const char *key; const char *label; const char *def; } kPa
+@@ -471,6 +491,7 @@ static const struct { const char *key; const char *label; const char *def; } kPa
      [PA_PREVWPN] = { "PrevWeapon", "Previous weapon",  "none" },
      [PA_GADGET]  = { "Gadget",     "Cycle gadget",     "b" },
      [PA_START]   = { "Start",      "Start / pause",    "start" },
@@ -42,7 +54,7 @@ index 44b6086..2bd65a5 100644
  };
  
  /* D643 (#145 b/c, #149): Original control scheme = a STRICT virtual N64
-@@ -507,7 +519,11 @@ static int  padPreset[MAX_PADS] = {0};           /* D518: per-seat (Input.PadPre
+@@ -507,7 +528,11 @@ static int  padPreset[MAX_PADS] = {0};           /* D518: per-seat (Input.PadPre
   * control style for continuous analog pitch;
   * 0 = legacy 1.1/HONEY + D166 digital pulse.
   * (D498: declared here so the stick-style helpers below can read it.) */
@@ -54,7 +66,20 @@ index 44b6086..2bd65a5 100644
  static int controlScheme = 0;                    /* D513 Input.ControlScheme: 0 Modern (port forces the style), 1 OG (the game's own selection is honoured) */
  /* D513 accessor (#145): watchsettings.c gates D564's pin of the game's own
   * "Look up/down" value on this: in the Modern scheme the port's Invert
-@@ -1920,10 +1936,156 @@ void inputForceNumPlayers(void)
+@@ -798,6 +823,12 @@ static int padSeatForSlot(int idx)
+     if (idx < 0) idx = 0;
+     if (idx >= MAX_PADS) idx = MAX_PADS - 1;
+     if (inputMpSplit() && inputMpKbmP1() && idx > 0) return idx - 1;
++#ifdef TARGET_EVERCADE
++    if (idx == 0 && !inputMpSplit() && s_evercadeSoloSeat >= 0 &&
++        s_evercadeSoloSeat < MAX_PADS && pads[s_evercadeSoloSeat]) {
++        return s_evercadeSoloSeat;
++    }
++#endif
+     return idx;
+ }
+ 
+@@ -1920,10 +1951,187 @@ void inputForceNumPlayers(void)
      }
  }
  
@@ -206,12 +231,43 @@ index 44b6086..2bd65a5 100644
 +        } else {
 +            evercadeCloseAllRawJoys();
 +        }
++        if (!inputMpSplit()) {
++            if (s_evercadeSoloSeat < 0 || s_evercadeSoloSeat >= MAX_PADS || !pads[s_evercadeSoloSeat]) {
++                s_evercadeSoloSeat = 0;
++                for (int s = 0; s < MAX_PADS; s++) {
++                    if (pads[s]) { s_evercadeSoloSeat = s; break; }
++                }
++            }
++            for (int s = 0; s < MAX_PADS; s++) {
++                if (!pads[s]) continue;
++                int active = (padReadRaw(pads[s]) != 0) ||
++                             SDL_GameControllerGetButton(pads[s], SDL_CONTROLLER_BUTTON_GUIDE);
++                if (!active) {
++                    const int ax_ids[4] = {
++                        SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
++                        SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY
++                    };
++                    for (int a = 0; a < 4; a++) {
++                        int v = SDL_GameControllerGetAxis(pads[s], ax_ids[a]);
++                        if (v > 12000 || v < -12000) { active = 1; break; }
++                    }
++                }
++                if (active) {
++                    if (s != s_evercadeSoloSeat) {
++                        s_evercadeSoloSeat = s;
++                        sysLogPrintf(LOG_INFO, "[evercade] solo active controller -> seat %d ('%s')",
++                                     s, SDL_GameControllerName(pads[s]) ? SDL_GameControllerName(pads[s]) : "(null)");
++                    }
++                    break;
++                }
++            }
++        }
 +    }
 +#endif
      if (s_seatCompactOwed && !inputMpSplit()) {
          inputOpenPads();   /* DNEW-mp-1: match over -> compact the seats */
      }
-@@ -2500,7 +2662,11 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
+@@ -2500,7 +2708,11 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
              int own = inputOverlayOwnerPad();
              int closeNow = 0;
              for (int i = 0; i < MAX_PADS; i++) {
@@ -223,7 +279,7 @@ index 44b6086..2bd65a5 100644
                  if (i == own && selNow && !padSelectPrev[i]) closeNow = 1;
                  padSelectPrev[i] = selNow;
              }
-@@ -3232,6 +3398,58 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
+@@ -3232,6 +3444,58 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
              padActPrev[idx] = po.actHeld;
          }
  
@@ -282,7 +338,7 @@ index 44b6086..2bd65a5 100644
          /* Select (BACK) opens the F10 options overlay -- the gamepad
           * equivalent of the F10 key for controller-only machines (Steam
           * Deck). The game never reads BACK, so nothing is withheld. */
-@@ -3244,6 +3462,7 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
+@@ -3244,6 +3508,7 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
              }
              padSelectPrev[idx] = selNow;
          }
@@ -290,6 +346,29 @@ index 44b6086..2bd65a5 100644
      }
  
      if (idx == 0 && scriptIsActive(0)) crouchNow = scriptSlots[0].crouch;
+@@ -3378,6 +3643,22 @@ static unsigned inputComputePadSlot(int idx, signed char *stick_x, signed char *
+         sysLogPrintf(LOG_NOTE, "GE_INPUTLOG cont%d: btn=%04x stick=(%d,%d)",
+                      idx, button, sx, sy);
+     }
++#ifdef EVERCADE_DEVICE
++    if (idx == 0 && getenv("GE_DEBUG_LOG") != NULL) {
++        static int s_dbgCount = 0;
++        static unsigned s_lastBtn = 0;
++        static int s_lastSX = 0, s_lastSY = 0;
++        if (s_dbgCount < 20 && (button || sx || sy) &&
++            (button != s_lastBtn || sx != s_lastSX || sy != s_lastSY)) {
++            s_lastBtn = button;
++            s_lastSX = sx;
++            s_lastSY = sy;
++            s_dbgCount++;
++            sysLogPrintf(LOG_INFO, "[evercade] input[%d] seat=%d btn=%04x stick=(%d,%d)",
++                         s_dbgCount, padSeatForSlot(0), button, sx, sy);
++        }
++    }
++#endif
+     return button;
+ }
+ 
 diff --git a/port/src/main.c b/port/src/main.c
 index bb2b5c4..c52fcb9 100644
 --- a/port/src/main.c
@@ -481,4 +560,3 @@ index 609f407..2f5afa5 100644
      if (cfgDeckPresetApplied) {
 -- 
 2.56.1
-

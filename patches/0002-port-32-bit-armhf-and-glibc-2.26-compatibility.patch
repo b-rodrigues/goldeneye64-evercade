@@ -1,34 +1,9 @@
-From 294dc99d747df5c9a871ae2057545b454c874be4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Bruno <bruno@localhost>
-Date: Fri, 1 Jan 2027 14:48:05 +0100
-Subject: [PATCH 2/4] port: 32-bit armhf and glibc 2.26 compatibility
+Date: Fri, 1 Jan 2027 14:55:00 +0100
+Subject: [PATCH 2/6] port: 32-bit armhf and glibc 2.26 compatibility
 
 ---
- assets/animationtable_data.h |  2 +-
- port/include/pc_protos.h     |  4 +-
- port/include/platform.h      |  2 +-
- port/include/portaddr.h      |  2 +
- port/shim/PR/gbi.h           | 14 ++++++-
- port/src/crash.c             | 22 +++++++++++
- port/src/dram.c              | 36 +++++++++++++++---
- port/src/fs.c                |  2 +-
- port/src/interpportal.c      |  4 ++
- port/src/libultra.c          |  4 ++
- port/src/pccg.c              |  2 +-
- port/src/pcmodels.c          |  2 +-
- port/src/port_addr.c         |  6 +++
- port/src/romconvert.c        |  2 +-
- port/src/romdata.c           | 73 ++++++++++++++++++++++++++++++++++--
- port/src/sha1.c              |  3 +-
- src/game/image_bank.c        |  2 +-
- src/game/initunk_005450.c    |  2 +-
- src/game/loadobjectmodel.c   |  2 +-
- src/game/objecthandler.c     |  2 +-
- src/game/rsp.c               |  2 +-
- src/memp.c                   |  2 +-
- src/music.c                  |  6 +--
- 23 files changed, 170 insertions(+), 28 deletions(-)
-
 diff --git a/assets/animationtable_data.h b/assets/animationtable_data.h
 index ec103bc..7936c15 100644
 --- a/assets/animationtable_data.h
@@ -96,7 +71,7 @@ index 2b3f2d9..822c982 100644
  }
  
 diff --git a/port/shim/PR/gbi.h b/port/shim/PR/gbi.h
-index ef49392..8ac558c 100644
+index ef49392..d2dc8de 100644
 --- a/port/shim/PR/gbi.h
 +++ b/port/shim/PR/gbi.h
 @@ -62,16 +62,24 @@
@@ -112,9 +87,9 @@ index ef49392..8ac558c 100644
  } Gdma_le;
 +#else
 +typedef struct {
-+    unsigned int par : 24; /* bits 0-23  = len (from packing) */
-+    unsigned int cmd : 8;  /* bits 24-31 = cmd (from packing) */
-+    uintptr_t    addr;     /* bits 32-63 = addr (from packing)*/
++    intptr_t  par : 24; /* bits 0-23  = len (from packing) */
++    intptr_t  cmd : 8;  /* bits 24-31 = cmd (signed to match G_ENDDL = -72) */
++    uintptr_t addr;     /* bits 32-63 = addr (from packing)*/
 +} Gdma_le;
 +#endif
  
@@ -692,4 +667,3 @@ index 6645002..1ccb7e8 100644
              u32 romSize = size;
 -- 
 2.56.1
-

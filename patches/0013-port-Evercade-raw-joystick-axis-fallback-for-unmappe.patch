@@ -1,0 +1,179 @@
+From: Antigravity <noreply@local>
+Subject: [PATCH] port(Evercade): raw joystick axis fallback for unmapped sticks
+
+Evercade OS injects a PRIORITY_USER SDL mapping for the 8BitDo Ultimate 2C
+Wired Controller (03009435c82d00001d30000011010000) without left/right stick
+axes or stick-click buttons, causing SDL_GameControllerGetAxis() to return 0.
+Add raw SDL_JoystickGetAxis()/SDL_JoystickGetButton() fallbacks when SDL has
+no binding for those controls (while skipping stickless Evercade pads).
+
+---
+ port/src/input.c | 0
+ 1 file changed, 0 insertions(+), 0 deletions(-)
+
+--- a/port/src/input.c
++++ b/port/src/input.c
+@@ -714,13 +714,84 @@
+     return (const PadTable *)SDL_AtomicGetPtr((void **)&padTabPub);
+ }
+ 
++#ifdef TARGET_EVERCADE
++static int evercadePadIsStickless(SDL_GameController *pad)
++{
++    if (!pad) return 1;
++    const char *name = SDL_GameControllerName(pad);
++    return (name && strstr(name, "Evercade") != NULL) ? 1 : 0;
++}
++
++static Sint16 evercadeGetAxis(SDL_GameController *pad, SDL_GameControllerAxis axis)
++{
++    if (!pad) return 0;
++    SDL_GameControllerButtonBind b = SDL_GameControllerGetBindForAxis(pad, axis);
++    if (b.bindType != SDL_CONTROLLER_BINDTYPE_NONE) {
++        return SDL_GameControllerGetAxis(pad, axis);
++    }
++    if (evercadePadIsStickless(pad)) return 0;
++    if (axis != SDL_CONTROLLER_AXIS_LEFTX &&
++        axis != SDL_CONTROLLER_AXIS_LEFTY &&
++        axis != SDL_CONTROLLER_AXIS_RIGHTX &&
++        axis != SDL_CONTROLLER_AXIS_RIGHTY) {
++        return 0;
++    }
++    SDL_Joystick *joy = SDL_GameControllerGetJoystick(pad);
++    if (!joy) return 0;
++    SDL_GameControllerButtonBind lt = SDL_GameControllerGetBindForAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
++    SDL_GameControllerButtonBind rt = SDL_GameControllerGetBindForAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
++    int isXInput = (lt.bindType == SDL_CONTROLLER_BINDTYPE_AXIS && lt.value.axis == 2) ||
++                   (rt.bindType == SDL_CONTROLLER_BINDTYPE_AXIS && rt.value.axis == 5);
++    int rawAxis = -1;
++    switch (axis) {
++    case SDL_CONTROLLER_AXIS_LEFTX:  rawAxis = 0; break;
++    case SDL_CONTROLLER_AXIS_LEFTY:  rawAxis = 1; break;
++    case SDL_CONTROLLER_AXIS_RIGHTX: rawAxis = isXInput ? 3 : 2; break;
++    case SDL_CONTROLLER_AXIS_RIGHTY: rawAxis = isXInput ? 4 : 3; break;
++    default: return 0;
++    }
++    return (rawAxis >= 0 && rawAxis < SDL_JoystickNumAxes(joy)) ? SDL_JoystickGetAxis(joy, rawAxis) : 0;
++}
++
++static Uint8 evercadeGetButton(SDL_GameController *pad, SDL_GameControllerButton btn)
++{
++    if (!pad) return 0;
++    SDL_GameControllerButtonBind b = SDL_GameControllerGetBindForButton(pad, btn);
++    if (b.bindType != SDL_CONTROLLER_BINDTYPE_NONE) {
++        return SDL_GameControllerGetButton(pad, btn);
++    }
++    if (evercadePadIsStickless(pad)) return 0;
++    if (btn != SDL_CONTROLLER_BUTTON_LEFTSTICK && btn != SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
++        return 0;
++    }
++    SDL_Joystick *joy = SDL_GameControllerGetJoystick(pad);
++    if (!joy) return 0;
++    int nbtns = SDL_JoystickNumButtons(joy);
++    int rawBtn = -1;
++    if (SDL_GameControllerGetVendor(pad) == 0x2dc8 && nbtns >= 15) {
++        rawBtn = (btn == SDL_CONTROLLER_BUTTON_LEFTSTICK) ? 13 : 14;
++    } else {
++        SDL_GameControllerButtonBind lt = SDL_GameControllerGetBindForAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
++        if (lt.bindType == SDL_CONTROLLER_BINDTYPE_AXIS && lt.value.axis == 2 && nbtns >= 11) {
++            rawBtn = (btn == SDL_CONTROLLER_BUTTON_LEFTSTICK) ? 9 : 10;
++        }
++    }
++    return (rawBtn >= 0 && rawBtn < nbtns) ? SDL_JoystickGetButton(joy, rawBtn) : 0;
++}
++#endif
++
+ /* Current raw source state of a pad (digital buttons + triggers). */
+ static u32 padReadRaw(SDL_GameController *pad)
+ {
+     u32 raw = 0;
+     if (!pad) return 0;
+-    for (int i = 0; i < PS_LT; i++)
++    for (int i = 0; i < PS_LT; i++) {
++#ifdef TARGET_EVERCADE
++        if (evercadeGetButton(pad, (SDL_GameControllerButton)kPadSrc[i].btn)) raw |= PSM(i);
++#else
+         if (SDL_GameControllerGetButton(pad, (SDL_GameControllerButton)kPadSrc[i].btn)) raw |= PSM(i);
++#endif
++    }
+     int trigPt = padTriggerPct * 327;   /* % of the 0..32767 trigger travel */
+     if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > trigPt) raw |= PSM(PS_LT);
+     if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > trigPt) raw |= PSM(PS_RT);
+@@ -1422,8 +1493,11 @@
+ #endif
+                 int phys = evercadePhysicalUsbPortFromPath(jpath);
+                 char *m = SDL_GameControllerMapping(pads[seat]);
+-                sysLogPrintf(LOG_INFO, "[evercade] seat %d path='%s' phys_port=%d mapping: %s",
+-                             seat, jpath ? jpath : "(null)", phys >= 0 ? phys + 1 : -1, m ? m : "(null)");
++                sysLogPrintf(LOG_INFO, "[evercade] seat %d path='%s' phys_port=%d raw: axes=%d btns=%d mapping: %s",
++                             seat, jpath ? jpath : "(null)", phys >= 0 ? phys + 1 : -1,
++                             joy ? SDL_JoystickNumAxes(joy) : -1,
++                             joy ? SDL_JoystickNumButtons(joy) : -1,
++                             m ? m : "(null)");
+                 if (m) SDL_free(m);
+             }
+         }
+@@ -2395,7 +2469,7 @@
+                         SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY
+                     };
+                     for (int a = 0; a < 4; a++) {
+-                        int v = SDL_GameControllerGetAxis(pads[s], ax_ids[a]);
++                        int v = evercadeGetAxis(pads[s], (SDL_GameControllerAxis)ax_ids[a]);
+                         if (v > 12000 || v < -12000) { active = 1; break; }
+                     }
+                 }
+@@ -3605,10 +3679,17 @@
+     /* ---- gamepad ---- */
+     SDL_GameController *pad = slotPad(idx);
+     if (pad) {
++#ifdef TARGET_EVERCADE
++        int lx = evercadeGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
++        int ly = evercadeGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
++        int rx = evercadeGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
++        int ry = evercadeGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
++#else
+         int lx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX);
+         int ly = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
+         int rx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX);
+         int ry = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY);
++#endif
+ 
+         /* D282: front-end menus (main menu, file select, mission-select map)
+          * share this same stick_x/stick_y channel with in-game look/movement.
+@@ -3972,6 +4053,16 @@
+             s_dbgCount++;
+             SDL_GameController *dbgPad = slotPad(0);
+             if (dbgPad) {
++#ifdef TARGET_EVERCADE
++                sysLogPrintf(LOG_INFO, "[evercade] input[%d] seat=%d btn=%04x stick=(%d,%d) L=(%d,%d) R=(%d,%d) T=(%d,%d)",
++                             s_dbgCount, padSeatForSlot(0), button, sx, sy,
++                             evercadeGetAxis(dbgPad, SDL_CONTROLLER_AXIS_LEFTX),
++                             evercadeGetAxis(dbgPad, SDL_CONTROLLER_AXIS_LEFTY),
++                             evercadeGetAxis(dbgPad, SDL_CONTROLLER_AXIS_RIGHTX),
++                             evercadeGetAxis(dbgPad, SDL_CONTROLLER_AXIS_RIGHTY),
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_TRIGGERLEFT),
++                             SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT));
++#else
+                 sysLogPrintf(LOG_INFO, "[evercade] input[%d] seat=%d btn=%04x stick=(%d,%d) L=(%d,%d) R=(%d,%d) T=(%d,%d)",
+                              s_dbgCount, padSeatForSlot(0), button, sx, sy,
+                              SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_LEFTX),
+@@ -3980,6 +4071,7 @@
+                              SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_RIGHTY),
+                              SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_TRIGGERLEFT),
+                              SDL_GameControllerGetAxis(dbgPad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT));
++#endif
+             } else {
+                 sysLogPrintf(LOG_INFO, "[evercade] input[%d] seat=%d btn=%04x stick=(%d,%d)",
+                              s_dbgCount, padSeatForSlot(0), button, sx, sy);
+@@ -4155,7 +4247,11 @@
+ short inputPadAxis(int idx, SDL_GameControllerAxis a)
+ {
+     if (idx < 0 || idx >= MAX_PADS || !pads[idx]) return 0;
++#ifdef TARGET_EVERCADE
++    return evercadeGetAxis(pads[idx], a);
++#else
+     return SDL_GameControllerGetAxis(pads[idx], a);
++#endif
+ }
+ 
+ /* D519: on the front end the game's red crosshair is the mouse pointer (D345).

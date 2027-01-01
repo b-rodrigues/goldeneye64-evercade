@@ -95,7 +95,6 @@ chmod 755 "${OUT_DIR}/special/ge007/ge007.arm"
 BUNDLED_LIBS=(
     "usr/lib/libSDL2-2.0.so.0"
     "usr/lib/libz.so.1"
-    "lib/libatomic.so.1"
 )
 SYSROOT_ROOT="${EVERSDK}/toolchain/arm-linux-gnueabihf/sysroot"
 for rel in "${BUNDLED_LIBS[@]}"; do
@@ -173,10 +172,17 @@ _ge007_rc=0
             mv -f "${LOG_FILE}" "${APP_DIR}/ge007.prev.log" 2>/dev/null || true
         fi
         export GE_DEBUG_LOG=1
+        export EVERCADE_PERF_LOG=1
         exec > "${LOG_FILE}" 2>&1
         echo "=== goldeneye64-evercade launch $(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true) ==="
+        grep -E '^(processor|model name|Hardware|Features|CPU implementer|CPU architecture|CPU part)' /proc/cpuinfo 2>/dev/null | head -n 20 || true
+        echo "governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+        if [ -f "${APP_DIR}/data/ge007.ini" ]; then
+            echo "=== saved config video keys ==="
+            grep -E '^(Fullscreen|Width|Height|VSync|FpsCap|MSAA|TextureFilter|Anisotropy|DrawDistance|LodDistance)' "${APP_DIR}/data/ge007.ini" 2>/dev/null || true
+        fi
     else
-        unset GE_DEBUG_LOG
+        unset GE_DEBUG_LOG EVERCADE_PERF_LOG
         exec >/dev/null 2>&1
     fi
 

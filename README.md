@@ -74,7 +74,6 @@ After copying, your EverSD card should contain:
         ├── ge007.arm           # Compiled armhf binary
         ├── libSDL2-2.0.so.0    # Bundled EverSDK SDL2 library
         ├── libz.so.1           # Bundled EverSDK zlib library
-        ├── libatomic.so.1      # Bundled EverSDK libatomic library (32-bit ARM 64-bit atomics)
         └── data/
             ├── ge007.ntsc-final.z64      # User-supplied GoldenEye 007 (USA) ROM
             ├── pcmodels-ntsc-final/      # Pre-converted 32-bit ARM model sidecars
@@ -106,7 +105,9 @@ Debug logging to `special/ge007/ge007.log` is **off by default**. To enable it, 
 touch /path/to/eversd/special/ge007/debug
 ```
 
-Launch the game again; output is written to `special/ge007/ge007.log` (the previous log rotates to `special/ge007/ge007.prev.log`). Delete `special/ge007/debug` when done to turn logging back off.
+Launch the game again; output is written to `special/ge007/ge007.log` (the previous log rotates to `special/ge007/ge007.prev.log`). Debug mode also enables `EVERCADE_PERF_LOG=1` (60-frame FPS / CPU / sync / swap breakdown) and logs `/proc/cpuinfo` and CPU governor. Delete `special/ge007/debug` when done to turn logging back off.
+
+For crash backtraces with frame pointers, unwind tables, and minimal debug symbols, build with `EVERCADE_DIAGNOSTICS=ON ./scripts/build-evercade.sh` (defaults to `OFF` for release performance).
 
 ## Controls
 

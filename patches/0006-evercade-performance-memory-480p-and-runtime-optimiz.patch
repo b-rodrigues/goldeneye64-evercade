@@ -1,0 +1,641 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bruno <bruno@localhost>
+Date: Fri, 1 Jan 2027 16:20:00 +0100
+Subject: [PATCH 6/6] evercade: performance, memory, 480p mode, static C++ runtime and diagnostics
+
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a884a0f..261dde1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -96,6 +96,7 @@ option(PORT_ADDR_STRICT "Validate N64->host address conversions at runtime" OFF)
+ option(USE_OPENGLES2 "Use OpenGL ES 2.0 instead of Desktop OpenGL" OFF)
+ option(TARGET_EVERCADE "Build with Evercade VS-R adaptations" OFF)
+ option(EVERCADE_DEVICE "Build for Evercade VS-R hardware (armhf)" OFF)
++option(EVERCADE_DIAGNOSTICS "Build with frame pointers, unwind tables, and debug info on Evercade" OFF)
+ 
+ if(EVERCADE_DEVICE)
+   set(TARGET_EVERCADE ON CACHE BOOL "Build with Evercade VS-R adaptations" FORCE)
+@@ -397,8 +398,17 @@ if(NOT GE_STACK_PROTECTOR_ALL)
+ endif()
+ # Keep frame pointers: dbghelp's StackWalk64 (crash handler + thread dumps)
+ # cannot read DWARF unwind info on MinGW, so the EBP chain is the only way to
+-# get a real backtrace of a hung/crashed game thread.
+-add_compile_options(-fno-omit-frame-pointer)
++# get a real backtrace of a hung/crashed game thread. On Evercade hardware
++# builds, omit frame pointers unless EVERCADE_DIAGNOSTICS is enabled.
++if(EVERCADE_DEVICE)
++  if(EVERCADE_DIAGNOSTICS)
++    add_compile_options(-fno-omit-frame-pointer -funwind-tables -g1)
++  else()
++    add_compile_options(-fomit-frame-pointer)
++  endif()
++else()
++  add_compile_options(-fno-omit-frame-pointer)
++endif()
+ 
+ # Optimisation: the software RSP + software rasteriser in port/fast3d are the
+ # hot path and are very sensitive to -O level (the difference between ~1 fps
+@@ -590,6 +600,8 @@ if(NOT EXTRA_LIBRARIES)
+     set(EXTRA_LIBRARIES dbghelp -static-libstdc++)
+   elseif(APPLE)
+     set(EXTRA_LIBRARIES stdc++ m pthread)
++  elseif(EVERCADE_DEVICE)
++    set(EXTRA_LIBRARIES m dl pthread rt)
+   else()
+     set(EXTRA_LIBRARIES stdc++ m dl pthread rt atomic)
+   endif()
+@@ -654,6 +666,9 @@ else()
+   file(GLOB_RECURSE SRC_FAST3D  "${CMAKE_SOURCE_DIR}/port/fast3d/*.cpp"
+                                 "${CMAKE_SOURCE_DIR}/port/fast3d/glad/*.c")
+ endif()
++if(EVERCADE_DEVICE)
++  set_source_files_properties(${SRC_FAST3D} PROPERTIES COMPILE_OPTIONS "-ffast-math")
++endif()
+ 
+ # Generated absolute ROM asset symbols for this region (see
+ # scripts/gen_romassets.py). Defines every obseg/ramrom/music label and the
+@@ -939,6 +954,10 @@ set_source_files_properties("${CMAKE_SOURCE_DIR}/src/game/lv.c" PROPERTIES COMPI
+ 
+ add_executable(ge007 ${SRC})
+ target_link_libraries(ge007 ${LIBS})
++if(EVERCADE_DEVICE)
++  target_link_libraries(ge007 -Wl,-Bstatic -latomic -Wl,-Bdynamic)
++  target_link_options(ge007 PRIVATE -static-libstdc++ -static-libgcc)
++endif()
+ if(GE_ONLINE)
+   # #include <enet/enet.h> in the net layer (port/include is already on the
+   # global include path for "net/net.h").
+diff --git a/port/fast3d/gfx_opengl.cpp b/port/fast3d/gfx_opengl.cpp
+index c56afb3..48384ea 100644
+--- a/port/fast3d/gfx_opengl.cpp
++++ b/port/fast3d/gfx_opengl.cpp
+@@ -268,7 +268,7 @@ static void gles2_blit_framebuffer(GLuint dst_fbo, int dst_w, int dst_h,
+ #endif
+ 
+ static int gfx_opengl_get_max_texture_size() {
+-    GLint max_texture_size;
++    GLint max_texture_size = 0;
+     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_size);
+     return max_texture_size;
+ }
+@@ -873,11 +873,15 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
+     glCompileShader(vertex_shader);
+     glGetShaderiv(vertex_shader, GL_COMPILE_STATUS, &success);
+     if (!success) {
+-        GLint max_length = 1024;
++        GLint max_length = 0;
+         glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &max_length);
+         char error_log[1024];
+-        glGetShaderInfoLog(vertex_shader, max_length, &max_length, &error_log[0]);
++        error_log[0] = '\0';
++        GLint copy_len = max_length > 0 ? min<GLint>(max_length, (GLint)sizeof(error_log) - 1) : (GLint)sizeof(error_log) - 1;
++        glGetShaderInfoLog(vertex_shader, copy_len, &copy_len, &error_log[0]);
++        error_log[sizeof(error_log) - 1] = '\0';
+         sysLogPrintf(LOG_ERROR, "Failed to compile this vertex shader (ID %llx, %x):\n%s", shader_id0, shader_id1, vs_buf);
++        fflush(stderr);
+         sysFatalError("Vertex shader compilation failed:\n%s", error_log);
+     }
+ 
+@@ -886,11 +890,15 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
+     glCompileShader(fragment_shader);
+     glGetShaderiv(fragment_shader, GL_COMPILE_STATUS, &success);
+     if (!success) {
+-        GLint max_length = 1024;
++        GLint max_length = 0;
+         glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &max_length);
+         char error_log[1024];
+-        glGetShaderInfoLog(fragment_shader, max_length, &max_length, &error_log[0]);
++        error_log[0] = '\0';
++        GLint copy_len = max_length > 0 ? min<GLint>(max_length, (GLint)sizeof(error_log) - 1) : (GLint)sizeof(error_log) - 1;
++        glGetShaderInfoLog(fragment_shader, copy_len, &copy_len, &error_log[0]);
++        error_log[sizeof(error_log) - 1] = '\0';
+         sysLogPrintf(LOG_ERROR, "Failed to compile this fragment shader (ID %llx, %x):\n%s", shader_id0, shader_id1, fs_buf);
++        fflush(stderr);
+         sysFatalError("Fragment shader compilation failed:\n%s", error_log);
+     }
+ 
+@@ -898,6 +906,19 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
+     glAttachShader(shader_program, vertex_shader);
+     glAttachShader(shader_program, fragment_shader);
+     glLinkProgram(shader_program);
++    glGetProgramiv(shader_program, GL_LINK_STATUS, &success);
++    if (!success) {
++        GLint max_length = 0;
++        glGetProgramiv(shader_program, GL_INFO_LOG_LENGTH, &max_length);
++        char error_log[1024];
++        error_log[0] = '\0';
++        GLint copy_len = max_length > 0 ? min<GLint>(max_length, (GLint)sizeof(error_log) - 1) : (GLint)sizeof(error_log) - 1;
++        glGetProgramInfoLog(shader_program, copy_len, &copy_len, &error_log[0]);
++        error_log[sizeof(error_log) - 1] = '\0';
++        sysLogPrintf(LOG_ERROR, "Failed to link shader program (ID %llx, %x):\n%s", shader_id0, shader_id1, error_log);
++        fflush(stderr);
++        sysFatalError("Shader program link failed:\n%s", error_log);
++    }
+ 
+     glDetachShader(shader_program, vertex_shader);
+     glDetachShader(shader_program, fragment_shader);
+@@ -2278,6 +2299,13 @@ static int gfx_opengl_create_framebuffer() {
+     glGenRenderbuffers(1, &rbo);
+     glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+ #ifdef USE_OPENGLES2
++#ifdef TARGET_EVERCADE
++    if (gles2_depth24_oes) {
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, 1, 1);
++    } else {
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, 1, 1);
++    }
++#else
+     if (gles2_depth_stencil_oes) {
+         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8_OES, 1, 1);
+     } else if (gles2_depth24_oes) {
+@@ -2285,6 +2313,7 @@ static int gfx_opengl_create_framebuffer() {
+     } else {
+         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, 1, 1);
+     }
++#endif
+ #else
+     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 1, 1);
+ #endif
+@@ -2354,6 +2383,13 @@ static void gfx_opengl_update_framebuffer_parameters(int fb_id, uint32_t width,
+             if (has_depth_buffer &&
+                 (fb.width != width || fb.height != height || fb.msaa_level != msaa_level || !fb.has_depth_buffer)) {
+                 glBindRenderbuffer(GL_RENDERBUFFER, fb.rbo);
++#ifdef TARGET_EVERCADE
++                if (gles2_depth24_oes) {
++                    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24_OES, width, height);
++                } else {
++                    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height);
++                }
++#else
+                 if (gles2_depth_stencil_oes) {
+                     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8_OES, width, height);
+                 } else if (gles2_depth24_oes) {
+@@ -2361,19 +2397,24 @@ static void gfx_opengl_update_framebuffer_parameters(int fb_id, uint32_t width,
+                 } else {
+                     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height);
+                 }
++#endif
+                 glBindRenderbuffer(GL_RENDERBUFFER, 0);
+             }
+ 
+             if (!fb.has_depth_buffer && has_depth_buffer) {
+                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, fb.rbo);
++#ifndef TARGET_EVERCADE
+                 if (gles2_depth_stencil_oes) {
+                     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fb.rbo);
+                 }
++#endif
+             } else if (fb.has_depth_buffer && !has_depth_buffer) {
+                 glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
++#ifndef TARGET_EVERCADE
+                 if (gles2_depth_stencil_oes) {
+                     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+                 }
++#endif
+             }
+ #else
+                 if (msaa_level <= 1) {
+diff --git a/port/fast3d/gfx_pc.cpp b/port/fast3d/gfx_pc.cpp
+index 5fda0a5..15f9370 100644
+--- a/port/fast3d/gfx_pc.cpp
++++ b/port/fast3d/gfx_pc.cpp
+@@ -7644,8 +7644,16 @@ extern "C" void gfx_init(const GfxInitSettings *settings) {
+     }
+ 
+     if (tex_upload_buffer == nullptr) {
+-        // We cap texture max to 8k, because why would you need more?
+-        int max_tex_size = std::min(8192, gfx_rapi->get_max_texture_size());
++        // We cap texture max to 8k (1k on Evercade), because why would you need more?
++        int reported_max = gfx_rapi->get_max_texture_size();
++        if (reported_max <= 0) {
++            reported_max = 1024;
++        }
++#ifdef TARGET_EVERCADE
++        int max_tex_size = std::min(1024, reported_max);
++#else
++        int max_tex_size = std::min(8192, reported_max);
++#endif
+         /* D625 test hook (inert by default): GE_FAKEMAXTEX=<n> caps the
+          * effective texpack ceiling so the low-end downscale path can be
+          * exercised on a high-GL-max machine. Vanilla upload is unaffected
+@@ -7659,8 +7667,14 @@ extern "C" void gfx_init(const GfxInitSettings *settings) {
+                              f, f);
+             }
+         }
+-        tex_upload_buffer = (uint8_t*)malloc(max_tex_size * max_tex_size * 4);
+         tex_upload_buffer_size = (size_t)max_tex_size * (size_t)max_tex_size * 4;   /* D615 */
++        tex_upload_buffer = (uint8_t*)malloc(tex_upload_buffer_size);
++        if (tex_upload_buffer == nullptr) {
++            sysLogPrintf(LOG_ERROR, "F3D: failed to allocate tex_upload_buffer (%zu bytes for max_tex_size=%d)",
++                         tex_upload_buffer_size, max_tex_size);
++            fprintf(stderr, "[evercade] Failed to allocate tex_upload_buffer for max_tex_size=%d\n", max_tex_size);
++            fflush(stderr);
++        }
+         max_tex_size_cached = max_tex_size;                                          /* D615 */
+         /* D625: record the effective texpack ceiling (GL max, 8K-capped) so
+          * a run log shows which side of the size guard a pack's 4K art lands
+diff --git a/port/fast3d/gfx_sdl2.cpp b/port/fast3d/gfx_sdl2.cpp
+index 47a8848..27f827a 100644
+--- a/port/fast3d/gfx_sdl2.cpp
++++ b/port/fast3d/gfx_sdl2.cpp
+@@ -1,4 +1,5 @@
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <SDL.h>
+ #include <time.h>
+ 
+@@ -129,11 +130,27 @@ static void set_fullscreen(bool on, bool call_callback) {
+      * Unless a resolution was picked explicitly, use the desktop mode of the
+      * display the window is on. */
+     if (on && fullscreen_flag == SDL_WINDOW_FULLSCREEN && !exclusive_mode_chosen) {
+-        SDL_DisplayMode dm;
+         const int disp = SDL_GetWindowDisplayIndex(wnd);
++#ifdef EVERCADE_DEVICE
++        SDL_DisplayMode desired = {};
++        SDL_DisplayMode closest = {};
++        desired.w = 640;
++        desired.h = 480;
++        if (SDL_GetClosestDisplayMode(disp >= 0 ? disp : 0, &desired, &closest) != nullptr) {
++            fprintf(stderr, "[evercade] selecting display mode %dx%d@%dHz\n",
++                    closest.w, closest.h, closest.refresh_rate);
++            fflush(stderr);
++            SDL_SetWindowDisplayMode(wnd, &closest);
++        } else {
++            fprintf(stderr, "[evercade] SDL_GetClosestDisplayMode(640x480) failed: %s\n", SDL_GetError());
++            fflush(stderr);
++        }
++#else
++        SDL_DisplayMode dm;
+         if (SDL_GetDesktopDisplayMode(disp >= 0 ? disp : 0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+             SDL_SetWindowDisplayMode(wnd, &dm);
+         }
++#endif
+     }
+     SDL_SetWindowFullscreen(wnd, on ? fullscreen_flag : 0);
+     if (call_callback && on_fullscreen_changed_callback) {
+@@ -213,7 +230,11 @@ static void gfx_sdl_init(const struct GfxWindowInitSettings *set) {
+     }
+ 
+     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
++#ifdef TARGET_EVERCADE
++    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
++#else
+     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
++#endif
+     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+     if (sysArgCheck("--debug-gl")) {
+         SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_DEBUG_FLAG);
+@@ -239,9 +260,13 @@ static void gfx_sdl_init(const struct GfxWindowInitSettings *set) {
+         posY = b.y + b.h / 2 - window_height / 2;
+     }
+ 
++#ifdef EVERCADE_DEVICE
++    fullscreen_flag = SDL_WINDOW_FULLSCREEN;
++#else
+     if (set->fullscreen_is_exclusive) {
+         fullscreen_flag = SDL_WINDOW_FULLSCREEN;
+     }
++#endif
+ 
+     // we will unhide the window once the GL context is successfully created
+ #ifdef EVERCADE_DEVICE
+@@ -344,16 +369,26 @@ static void gfx_sdl_init(const struct GfxWindowInitSettings *set) {
+         int win_w = 0, win_h = 0, draw_w = 0, draw_h = 0;
+         SDL_GetWindowSize(wnd, &win_w, &win_h);
+         SDL_GL_GetDrawableSize(wnd, &draw_w, &draw_h);
++        if (draw_w > 0 && draw_h > 0) {
++            window_width = draw_w;
++            window_height = draw_h;
++        }
+         SDL_ShowCursor(SDL_DISABLE);
++        const char* video_driver = SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "(null)";
+         sysLogPrintf(LOG_NOTE, "[evercade] video_driver=%s window=%dx%d drawable=%dx%d",
+-                     SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "(null)",
+-                     win_w, win_h, draw_w, draw_h);
++                     video_driver, win_w, win_h, draw_w, draw_h);
++        fprintf(stderr, "[evercade] video_driver=%s window=%dx%d drawable=%dx%d\n",
++                video_driver, win_w, win_h, draw_w, draw_h);
+ #ifdef USE_OPENGLES2
++        const char* gl_vendor = glGetString(GL_VENDOR) ? (const char*)glGetString(GL_VENDOR) : "(null)";
++        const char* gl_renderer = glGetString(GL_RENDERER) ? (const char*)glGetString(GL_RENDERER) : "(null)";
++        const char* gl_version = glGetString(GL_VERSION) ? (const char*)glGetString(GL_VERSION) : "(null)";
+         sysLogPrintf(LOG_NOTE, "[evercade] GL vendor='%s' renderer='%s' version='%s'",
+-                     glGetString(GL_VENDOR) ? (const char*)glGetString(GL_VENDOR) : "(null)",
+-                     glGetString(GL_RENDERER) ? (const char*)glGetString(GL_RENDERER) : "(null)",
+-                     glGetString(GL_VERSION) ? (const char*)glGetString(GL_VERSION) : "(null)");
++                     gl_vendor, gl_renderer, gl_version);
++        fprintf(stderr, "[evercade] GL vendor='%s' renderer='%s' version='%s'\n",
++                gl_vendor, gl_renderer, gl_version);
+ #endif
++        fflush(stderr);
+     }
+ #else
+     // D550: window / taskbar icon = the project mark (generated by
+@@ -389,11 +424,27 @@ static void gfx_sdl_init(const struct GfxWindowInitSettings *set) {
+      * (1600x900 on a 3840x2160 panel). The mode is applied when the hidden
+      * window is shown, so set it here first. */
+     if (fullscreen_state && fullscreen_flag == SDL_WINDOW_FULLSCREEN && !exclusive_mode_chosen) {
+-        SDL_DisplayMode dm;
+         const int disp = SDL_GetWindowDisplayIndex(wnd);
++#ifdef EVERCADE_DEVICE
++        SDL_DisplayMode desired = {};
++        SDL_DisplayMode closest = {};
++        desired.w = 640;
++        desired.h = 480;
++        if (SDL_GetClosestDisplayMode(disp >= 0 ? disp : 0, &desired, &closest) != nullptr) {
++            fprintf(stderr, "[evercade] selecting display mode %dx%d@%dHz\n",
++                    closest.w, closest.h, closest.refresh_rate);
++            fflush(stderr);
++            SDL_SetWindowDisplayMode(wnd, &closest);
++        } else {
++            fprintf(stderr, "[evercade] SDL_GetClosestDisplayMode(640x480) failed: %s\n", SDL_GetError());
++            fflush(stderr);
++        }
++#else
++        SDL_DisplayMode dm;
+         if (SDL_GetDesktopDisplayMode(disp >= 0 ? disp : 0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+             SDL_SetWindowDisplayMode(wnd, &dm);
+         }
++#endif
+     }
+     SDL_ShowWindow(wnd);
+     // D566: SDL2 starts with text input enabled; with it on, Steam's Game Mode
+@@ -417,6 +468,10 @@ static void gfx_sdl_set_fullscreen(bool enable) {
+ }
+ 
+ static void gfx_sdl_set_fullscreen_exclusive(bool enable) {
++#ifdef EVERCADE_DEVICE
++    (void)enable;
++    fullscreen_flag = SDL_WINDOW_FULLSCREEN;
++#else
+     const uint32_t newflag = enable ? SDL_WINDOW_FULLSCREEN : SDL_WINDOW_FULLSCREEN_DESKTOP;
+     if (fullscreen_flag != newflag) {
+         fullscreen_flag = newflag;
+@@ -426,6 +481,7 @@ static void gfx_sdl_set_fullscreen_exclusive(bool enable) {
+             set_fullscreen(enable, true);
+         }
+     }
++#endif
+ }
+ 
+ static void gfx_sdl_set_maximize_window(bool enable) {
+@@ -844,6 +900,60 @@ static inline void sync_framerate_with_timer(void) {
+ extern "C" void (*gfx_pre_swap_hook)(void) = NULL;
+ 
+ static void gfx_sdl_swap_buffers_begin(void) {
++#ifdef EVERCADE_DEVICE
++    static const bool sPerfLog = getenv("EVERCADE_PERF_LOG") != NULL;
++    if (sPerfLog) {
++        static uint64_t sPrevAfterSwap = 0;
++        static uint64_t sPerfFreq = 0;
++        static uint32_t sFrames = 0;
++        static double sCpuSumMs = 0.0, sCpuMaxMs = 0.0;
++        static double sSyncSumMs = 0.0;
++        static double sSwapSumMs = 0.0, sSwapMaxMs = 0.0;
++        static double sFrameSumMs = 0.0;
++        if (sPerfFreq == 0) {
++            sPerfFreq = SDL_GetPerformanceFrequency();
++        }
++        const uint64_t tBeforeSync = SDL_GetPerformanceCounter();
++        if (target_fps && !portOwnsPresentationCadence()) {
++            sync_framerate_with_timer();
++        }
++        if (gfx_pre_swap_hook) {
++            gfx_pre_swap_hook();
++        }
++        const uint64_t tAfterSync = SDL_GetPerformanceCounter();
++        SDL_GL_SwapWindow(wnd);
++        const uint64_t tAfterSwap = SDL_GetPerformanceCounter();
++
++        if (sPrevAfterSwap != 0 && sPerfFreq != 0) {
++            const double toMs = 1000.0 / (double)sPerfFreq;
++            const double cpuMs = (double)(tBeforeSync - sPrevAfterSwap) * toMs;
++            const double syncMs = (double)(tAfterSync - tBeforeSync) * toMs;
++            const double swapMs = (double)(tAfterSwap - tAfterSync) * toMs;
++            const double frameMs = (double)(tAfterSwap - sPrevAfterSwap) * toMs;
++            sCpuSumMs += cpuMs;
++            if (cpuMs > sCpuMaxMs) {
++                sCpuMaxMs = cpuMs;
++            }
++            sSyncSumMs += syncMs;
++            sSwapSumMs += swapMs;
++            if (swapMs > sSwapMaxMs) {
++                sSwapMaxMs = swapMs;
++            }
++            sFrameSumMs += frameMs;
++            if (++sFrames >= 60) {
++                const double fps = sFrameSumMs > 0.0 ? (1000.0 * sFrames) / sFrameSumMs : 0.0;
++                fprintf(stderr,
++                        "[evercade] perf (60f): fps=%.1f cpu_avg=%.2fms cpu_max=%.2fms sync_avg=%.2fms swap_avg=%.2fms swap_max=%.2fms\n",
++                        fps, sCpuSumMs / sFrames, sCpuMaxMs, sSyncSumMs / sFrames, sSwapSumMs / sFrames, sSwapMaxMs);
++                fflush(stderr);
++                sFrames = 0;
++                sCpuSumMs = sCpuMaxMs = sSyncSumMs = sSwapSumMs = sSwapMaxMs = sFrameSumMs = 0.0;
++            }
++        }
++        sPrevAfterSwap = tAfterSwap;
++        return;
++    }
++#endif
+     /* D1133: declined while the kernel tick paces (see the target_fps comment
+      * above); target_fps is also 0 in that case, so the effective value stays
+      * honest for diagnostics (§D91 Tell 3: read the effective value). */
+diff --git a/port/src/crash.c b/port/src/crash.c
+index cc53b9c..b002c83 100644
+--- a/port/src/crash.c
++++ b/port/src/crash.c
+@@ -384,12 +384,7 @@ static void crashStackTrace(char *msg, int sig, void *pc, ucontext_t *ucontext,
+     void *frames[CRASH_MAX_FRAMES] = { NULL };
+ 
+     const int nframes = backtrace(frames, CRASH_MAX_FRAMES);
+-    if (nframes <= 0) {
+-        CRASH_MSG("no information\n");
+-        return;
+-    }
+-
+-    char **strings = backtrace_symbols(frames, nframes);
++    char **strings = (nframes > 0) ? backtrace_symbols(frames, nframes) : NULL;
+ 
+     CRASH_MSG("SIGNAL: %d\n", sig);
+     if (siginfo && (sig == SIGSEGV || sig == SIGBUS)) {
+@@ -412,6 +407,9 @@ static void crashStackTrace(char *msg, int sig, void *pc, ucontext_t *ucontext,
+                   (void *)ucontext->uc_mcontext.gregs[REG_RBP]);
+     }
+ #elif defined(PLATFORM_LINUX) && defined(__arm__)
++    if (siginfo) {
++        CRASH_MSG("SI_ADDR: %p  SI_CODE: %d\n", (void *)siginfo->si_addr, siginfo->si_code);
++    }
+     if (ucontext) {
+         CRASH_MSG("REGS: r0=%08lx r1=%08lx r2=%08lx r3=%08lx r4=%08lx r5=%08lx r6=%08lx r7=%08lx\n",
+                   (unsigned long)ucontext->uc_mcontext.arm_r0,
+@@ -431,6 +429,34 @@ static void crashStackTrace(char *msg, int sig, void *pc, ucontext_t *ucontext,
+                   (unsigned long)ucontext->uc_mcontext.arm_sp,
+                   (unsigned long)ucontext->uc_mcontext.arm_lr,
+                   (unsigned long)ucontext->uc_mcontext.arm_pc);
++        CRASH_MSG("cpsr=%08lx fault_address=%08lx\n",
++                  (unsigned long)ucontext->uc_mcontext.arm_cpsr,
++                  (unsigned long)ucontext->uc_mcontext.fault_address);
++        {
++            Dl_info info;
++            unsigned long arm_pc = (unsigned long)ucontext->uc_mcontext.arm_pc;
++            unsigned long arm_lr = (unsigned long)ucontext->uc_mcontext.arm_lr;
++            if (dladdr((void *)(uintptr_t)arm_pc, &info)) {
++                unsigned long foff = info.dli_fbase ? (arm_pc - (unsigned long)(uintptr_t)info.dli_fbase) : 0;
++                const char *fname = info.dli_fname ? info.dli_fname : "(unknown)";
++                if (info.dli_sname) {
++                    unsigned long soff = info.dli_saddr ? (arm_pc - (unsigned long)(uintptr_t)info.dli_saddr) : 0;
++                    CRASH_MSG("PC_LOC: %s (+0x%lx) [%s +0x%lx]\n", info.dli_sname, soff, fname, foff);
++                } else {
++                    CRASH_MSG("PC_LOC: [%s +0x%lx]\n", fname, foff);
++                }
++            }
++            if (dladdr((void *)(uintptr_t)arm_lr, &info)) {
++                unsigned long foff = info.dli_fbase ? (arm_lr - (unsigned long)(uintptr_t)info.dli_fbase) : 0;
++                const char *fname = info.dli_fname ? info.dli_fname : "(unknown)";
++                if (info.dli_sname) {
++                    unsigned long soff = info.dli_saddr ? (arm_lr - (unsigned long)(uintptr_t)info.dli_saddr) : 0;
++                    CRASH_MSG("LR_LOC: %s (+0x%lx) [%s +0x%lx]\n", info.dli_sname, soff, fname, foff);
++                } else {
++                    CRASH_MSG("LR_LOC: [%s +0x%lx]\n", fname, foff);
++                }
++            }
++        }
+     }
+ #elif defined(PLATFORM_MACOS) && defined(PLATFORM_ARM)
+     /* Darwin's uc_mcontext is a POINTER to __darwin_mcontext64; the arm64
+@@ -457,19 +483,42 @@ static void crashStackTrace(char *msg, int sig, void *pc, ucontext_t *ucontext,
+     CRASH_MSG("PC: ");
+     if (pc) {
+         CRASH_MSG("%p\n", pc);
+-    } else if (strings) {
++    } else if (nframes > 0 && strings) {
+         CRASH_MSG("%s\n", strings[0]);
+-    } else {
++    } else if (nframes > 0) {
+         CRASH_MSG("%p\n", frames[0]);
++    } else {
++        CRASH_MSG("(null)\n");
+     }
+ 
+-    CRASH_MSG("MODULE: %p\n", crashGetModuleBase(frames[0]));
++    CRASH_MSG("MODULE: %p\n", crashGetModuleBase(pc ? pc : frames[0]));
+     CRASH_MSG("MAIN MODULE: %p\n", crashGetModuleBase(crashInit));
+     CRASH_MSG("\nBACKTRACE:\n");
+ 
++    if (nframes <= 0) {
++        CRASH_MSG("no information\n");
++        return;
++    }
++
+     int i;
+     for (i = 0; i < nframes; ++i) {
+         CRASH_MSG("#%02d: ", i);
++#if defined(PLATFORM_LINUX) && defined(__arm__)
++        {
++            Dl_info info;
++            if (dladdr(frames[i], &info)) {
++                unsigned long foff = info.dli_fbase ? ((unsigned long)(uintptr_t)frames[i] - (unsigned long)(uintptr_t)info.dli_fbase) : 0;
++                const char *fname = info.dli_fname ? info.dli_fname : "(unknown)";
++                if (info.dli_sname) {
++                    unsigned long soff = info.dli_saddr ? ((unsigned long)(uintptr_t)frames[i] - (unsigned long)(uintptr_t)info.dli_saddr) : 0;
++                    CRASH_MSG("%s (+0x%lx) [%s +0x%lx]\n", info.dli_sname, soff, fname, foff);
++                } else {
++                    CRASH_MSG("%s [%s +0x%lx]\n", (strings && strings[i]) ? strings[i] : "?", fname, foff);
++                }
++                continue;
++            }
++        }
++#endif
+         if (strings && strings[i]) {
+             CRASH_MSG("%s\n", strings[i]);
+         } else {
+@@ -510,6 +559,8 @@ static void crashHandler(int sig, siginfo_t *siginfo, void *ctx)
+         pc = (void *)ucontext->uc_mcontext.gregs[REG_EIP];
+ #elif defined(PLATFORM_LINUX) && defined(PLATFORM_X86_64)
+         pc = (void *)ucontext->uc_mcontext.gregs[REG_RIP];
++#elif defined(PLATFORM_LINUX) && defined(__arm__)
++        pc = (void *)(uintptr_t)ucontext->uc_mcontext.arm_pc;
+ #elif defined(PLATFORM_MACOS) && defined(PLATFORM_X86_64)
+         pc = (void *)ucontext->uc_mcontext->__ss.__rip;
+ #elif defined(PLATFORM_MACOS) && defined(PLATFORM_ARM)
+@@ -523,6 +574,12 @@ static void crashHandler(int sig, siginfo_t *siginfo, void *ctx)
+     fflush(stdout);
+ 
+     crashStackTrace(msg, sig, pc, ucontext, siginfo);
++#if defined(PLATFORM_LINUX) && defined(__arm__)
++    if (msg[0]) {
++        fprintf(stderr, "%s\n", msg);
++        fflush(stderr);
++    }
++#endif
+ 
+     {
+         FILE *f = fopen(CRASH_LOG_FNAME, "wb");
+diff --git a/port/src/video.c b/port/src/video.c
+index 2f5afa5..5d1e805 100644
+--- a/port/src/video.c
++++ b/port/src/video.c
+@@ -103,7 +103,11 @@ static int cfgSafeAreaCrop  = 1;   /* crop the N64 TV-overscan safe-area margin
+ static int cfgAspectMode    = 0;   /* D447: 0 = Window (fill the window), 1 = Original (pillar/letterbox to the console aspect: 4:3, or 16:9 while the game's Ratio option is 16:9). D508: 2 = 16:9, 3 = 21:9 (forced) */
+ static int cfgFullscreen    = 0;   /* 0 = windowed, 1 = borderless fullscreen   */
+ #endif
++#ifdef EVERCADE_DEVICE
++static int cfgFullscreenMode = 1;  /* Exclusive fullscreen for 480p KMSDRM mode */
++#else
+ static int cfgFullscreenMode = 0;  /* D511: fullscreen flavour, 0 = borderless desktop, 1 = exclusive */
++#endif
+ static int cfgDeckPresetApplied = 0; /* D283: 1 once the Steam Deck preset has been considered */
+ static int cfgLowEndConsidered = 0;  /* D482: 1 once the low-end GPU defaults have been considered */
+ static int cfgDefaultsRev = 0;       /* D546: 1 once the 2.5x -> 2.0x draw/LOD default migration ran */
+@@ -1521,6 +1525,11 @@ int videoInit(void)
+     }
+     int havePos = (winX >= 0 && winY >= 0);
+ 
++#ifdef EVERCADE_DEVICE
++    winW = 640;
++    winH = 480;
++    forceWindowed = 0;
++#endif
+     struct GfxInitSettings set = {
+         .wapi = wmAPI,
+         .rapi = renderingAPI,
+@@ -1530,8 +1539,13 @@ int videoInit(void)
+             .height = winH,
+             .x = havePos ? winX : 100,
+             .y = havePos ? winY : 100,
++#ifdef EVERCADE_DEVICE
++            .fullscreen = true,
++            .fullscreen_is_exclusive = true,
++#else
+             .fullscreen = !forceWindowed && cfgFullscreen != 0,
+             .fullscreen_is_exclusive = cfgFullscreenMode != 0,
++#endif
+             .maximized = !forceWindowed && cfgWinMax != 0,
+             .centered = !havePos,
+             .allow_hidpi = false,
+@@ -1567,6 +1581,11 @@ int videoInit(void)
+ 
+     videoApplyTexFilter();
+     videoApplyImageOptions();
++#ifdef EVERCADE_DEVICE
++    fprintf(stderr, "[evercade] texture_filter=%d msaa=%d aniso=%d draw=%d lod=%d\n",
++            cfgTexFilter, gfx_msaa_level, cfgAniso, cfgDrawDistance, cfgLodDistance);
++    fflush(stderr);
++#endif
+ 
+     /* The GL context is currently current on this (host main) thread, but all
+      * rendering happens on the game's scheduler thread. WGL only allows a
+diff --git a/src/game/bgroomtrans.c b/src/game/bgroomtrans.c
+index ed6c568..bc6db9c 100644
+--- a/src/game/bgroomtrans.c
++++ b/src/game/bgroomtrans.c
+@@ -92,7 +92,7 @@ static s32 s_roomMtxCap = AMT300;
+  * storage is made on every route stage, also when the slots stay static (1P
+  * Dam is 276 slots): before, it existed only once the cache grew, so the
+  * float matrices never ran in 1P. */
+-extern void *xblaArenaAlloc(unsigned long long n);
++extern void *xblaArenaAlloc(size_t n);
+ 
+ static void roomMtxEnsureCap(s32 wanted)
+ {

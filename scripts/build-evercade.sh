@@ -39,6 +39,14 @@ set(EVERSDK_TOOLCHAIN "${EVERSDK}/toolchain")
 set(CMAKE_SYSROOT "\${EVERSDK_TOOLCHAIN}/arm-linux-gnueabihf/sysroot")
 set(CMAKE_C_COMPILER   "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc")
 set(CMAKE_CXX_COMPILER "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-g++")
+set(CMAKE_C_FLAGS_INIT   "-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard")
+set(CMAKE_CXX_FLAGS_INIT "-mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard")
+set(CMAKE_AR                  "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ar" CACHE FILEPATH "ar")
+set(CMAKE_RANLIB              "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ranlib" CACHE FILEPATH "ranlib")
+set(CMAKE_C_COMPILER_AR       "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ar" CACHE FILEPATH "c-ar")
+set(CMAKE_CXX_COMPILER_AR     "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ar" CACHE FILEPATH "cxx-ar")
+set(CMAKE_C_COMPILER_RANLIB   "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ranlib" CACHE FILEPATH "c-ranlib")
+set(CMAKE_CXX_COMPILER_RANLIB "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-gcc-ranlib" CACHE FILEPATH "cxx-ranlib")
 set(CMAKE_LINKER       "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-ld" CACHE FILEPATH "linker")
 set(CMAKE_OBJCOPY      "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-objcopy" CACHE FILEPATH "objcopy")
 set(CMAKE_STRIP        "\${EVERSDK_TOOLCHAIN}/bin/\${CMAKE_SYSTEM_PROCESSOR}-\${TARGET_ABI}-strip" CACHE FILEPATH "strip")
@@ -53,6 +61,16 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 CMAKE
 
+# Invalidate CMake cache when toolchain flags or diagnostics mode change so
+# CMAKE_*_FLAGS_INIT and IPO settings are always applied.
+EVERCADE_DIAGNOSTICS="${EVERCADE_DIAGNOSTICS:-OFF}"
+TOOLCHAIN_STAMP="${ARMHF_BUILD}/.toolchain-stamp"
+TOOLCHAIN_SIG="$(sha256sum "${TOOLCHAIN_FILE}" | awk '{print $1}')-diag=${EVERCADE_DIAGNOSTICS}"
+if [ ! -f "${TOOLCHAIN_STAMP}" ] || [ "$(cat "${TOOLCHAIN_STAMP}")" != "${TOOLCHAIN_SIG}" ]; then
+    rm -rf "${ARMHF_BUILD}/CMakeCache.txt" "${ARMHF_BUILD}/CMakeFiles"
+    printf '%s\n' "${TOOLCHAIN_SIG}" > "${TOOLCHAIN_STAMP}"
+fi
+
 echo "==> Cross-compiling GoldenEye 007 for Evercade VS-R (armhf, GLES2) <=="
 # Clear host compiler env vars from Nix stdenv/shellHook so cross-compile uses the toolchain file cleanly.
 env -u CC -u CXX -u LD -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR \
@@ -61,6 +79,7 @@ env -u CC -u CXX -u LD -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR \
     -DCMAKE_BUILD_TYPE=Release \
     -DTARGET_EVERCADE=ON \
     -DEVERCADE_DEVICE=ON \
+    -DEVERCADE_DIAGNOSTICS="${EVERCADE_DIAGNOSTICS}" \
     -DUSE_OPENGLES2=ON \
     -DROMID=ntsc-final \
     -DGE_BUILD_HASH=10862b4 \

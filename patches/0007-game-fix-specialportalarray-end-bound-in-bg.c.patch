@@ -1,0 +1,38 @@
+From: Antigravity <antigravity@local>
+Date: Fri, 1 Jan 2027 18:45:00 +0100
+Subject: [PATCH] game: fix specialportalarray end bound in sub_GAME_7F0B37EC
+
+On 32-bit ARM, GCC places levelentry_index between specialportalarray and
+g_BgCurrentRoom in .data. sub_GAME_7F0B37EC uses &g_BgCurrentRoom as the end
+sentinel for specialportalarray, so on Dam (levelentry_index == 0) it matched
+levelentry_index as a level entry, walked past g_BgCurrentRoom into adjacent
+.data, hit a 0xFF byte, and spun forever because u8 portal wraps 255 -> 0.
+
+Use specialportalarray + sizeof(specialportalarray) under PORT.
+---
+--- a/src/game/bg.c	2027-01-01 18:43:18.357933274 +0100
++++ b/src/game/bg.c	2027-01-01 18:43:18.511575848 +0100
+@@ -353,7 +353,11 @@
+     u32 masked;
+ 
+     ptr = (u8 *)specialportalarray;
++#ifdef PORT
++    end = (u8 *)specialportalarray + sizeof(specialportalarray);
++#else
+     end = (u8 *)&g_BgCurrentRoom;
++#endif
+ 
+     do {
+         if (levelentry_index == *ptr++) {
+@@ -386,7 +390,11 @@
+         }
+ 
+         ptr++;
++#ifdef PORT
++    } while (ptr < end);
++#else
+     } while ((u32)ptr < (u32)end);
++#endif
+ }
+ 
+ 
